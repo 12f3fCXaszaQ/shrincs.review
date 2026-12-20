@@ -18,6 +18,8 @@ pub const BUG_FREQUENCIES: [&str; 4] = ["always", "sometimes", "once", "unknown"
 /// `BUG_LIMITS`.
 pub const BUGS_PER_PERSON_PER_DAY: i64 = 25;
 pub const BUGS_PER_DAY: i64 = 500;
+/// Bounded global daily ceiling for `manual-local` fallback receipts so pre-dispatch failures cannot flood SQLite/audit.
+pub const BUGS_MANUAL_LOCAL_PER_DAY: i64 = 2_000;
 pub const PLUS_ONE_PER_PERSON_PER_DAY: i64 = 25;
 const TRUSTED_REPORTER_LABEL: &str = "trusted-reporter";
 
@@ -642,31 +644,67 @@ impl Filing<'_> {
         text_of(&self.clean, "component").unwrap_or("")
     }
 
+    /// Settles the report and its audit entry inside an active transaction. `more`: more data for the entry.
+    fn record_in_tx(&self, outcome: &str, issue: Option<&str>, more: Value) -> Res {
+        let ctx = self.ctx;
+        let now = ctx.now_iso();
+        let changed = ctx.db.run("UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", params![outcome, issue, now, self.id])?;
+        if changed == 0 {
+            return Err(Error::Internal("Bug report reservation missing".into()));
+        }
+        let mut data = json!({ "kind": kind_of(&self.clean), "component": self.component(), "severity": self.clean.get("severity"), "issue": issue, "redacted": self.removed.len() });
+        data.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+        append_audit(ctx, AuditInput {
+            at: now, actor: format!("u{}", self.person), op: match outcome { "manual" | "manual-local" => "report.bug.manual", "filed" => "report.bug.filed", _ => "report.bug.plus-one" },
+            object: self.id.clone(), new_state: Some(outcome.into()), request_id: self.request_id.into(),
+            data, ..Default::default()
+        })?;
+        Ok(())
+    }
+
     /// Settles the report and its audit entry together. `more`: more data for the entry.
     fn record(&self, outcome: &str, issue: Option<&str>, more: Value) -> Res {
-        let ctx = self.ctx;
-        ctx.db.tx(|| {
-            let now = ctx.now_iso();
-            let changed = ctx.db.run("UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", params![outcome, issue, now, self.id])?;
-            if changed == 0 {
-                return Err(Error::Internal("Bug report reservation missing".into()));
-            }
-            let mut data = json!({ "kind": kind_of(&self.clean), "component": self.component(), "severity": self.clean.get("severity"), "issue": issue, "redacted": self.removed.len() });
-            data.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
-            append_audit(ctx, AuditInput {
-                at: now, actor: format!("u{}", self.person), op: match outcome { "manual" => "report.bug.manual", "filed" => "report.bug.filed", _ => "report.bug.plus-one" },
-                object: self.id.clone(), new_state: Some(outcome.into()), request_id: self.request_id.into(),
-                data, ..Default::default()
-            })?;
-            Ok(())
-        })
+        self.ctx.db.tx(|| self.record_in_tx(outcome, issue, more.clone()))
     }
 
     /// Records the report as not filed, and answers with what the caller needs to retry or file it by hand.
     /// `check_url`: open-issue search to run before retrying or filing by hand, so no duplicate issue is opened.
     /// `retryable`: the failure happened before any GitHub write was dispatched, so the report can be submitted again.
     fn manual(&self, reason: &str, operator_step: &str, check_url: &str, retryable: bool, uncertain: bool) -> Res<Value> {
-        self.record("manual", None, json!({ "outcome_uncertain": uncertain, "retryable": retryable }))?;
+        let outcome = if uncertain { "manual" } else { "manual-local" };
+        let more = json!({ "outcome_uncertain": uncertain, "retryable": retryable });
+        if !uncertain {
+            // Pre-dispatch manual receipts wrote nothing to GitHub: record them as `manual-local` so they never
+            // consume GitHub new-issue budgets (`BUGS_PER_DAY` / `BUGS_PER_PERSON_PER_DAY`), while atomically
+            // enforcing separate per-person and global daily ceilings against DB/audit flooding (#61796).
+            let limited_reason = self.ctx.db.tx(|| -> Res<Option<&'static str>> {
+                if !self.trusted {
+                    let local_mine = self.ctx.db.count(
+                        "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome = 'manual-local'",
+                        params![self.person, self.day],
+                    )?;
+                    if local_mine >= BUGS_PER_PERSON_PER_DAY {
+                        self.ctx.db.run("DELETE FROM bug_reports WHERE id = ? AND outcome = 'pending'", [&self.id])?;
+                        return Ok(Some("bug-reports-manual-per-person-per-day"));
+                    }
+                }
+                let local_all = self.ctx.db.count(
+                    "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome = 'manual-local'",
+                    params![self.day],
+                )?;
+                if local_all >= BUGS_MANUAL_LOCAL_PER_DAY {
+                    self.ctx.db.run("DELETE FROM bug_reports WHERE id = ? AND outcome = 'pending'", [&self.id])?;
+                    return Ok(Some("bug-reports-manual-global-per-day"));
+                }
+                self.record_in_tx(outcome, None, more.clone())?;
+                Ok(None)
+            })?;
+            if let Some(limit_reason) = limited_reason {
+                return Err(ApiError::new(Category::RateLimited, limit_reason).retry(seconds_until_utc_day_reset(self.ctx.now())).into());
+            }
+        } else {
+            self.record(outcome, None, more)?;
+        }
         let mut out = json!({
             "status": "manual", "report": self.id, "filed": false, "reason": reason, "operator_step": operator_step,
             "outcome_uncertain": uncertain, "retryable": retryable, "check_url": check_url,
@@ -734,18 +772,43 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     let mut f = Filing { ctx, person, request_id, id, day, clean, removed, title, body, reporter, trusted, write_dispatched: false, new_issue: None };
     let limited = |reason: &str| -> Res<Value> { Err(ApiError::new(Category::RateLimited, reason).retry(seconds_until_utc_day_reset(ctx.now())).into()) };
     let reserved = ctx.db.tx(|| {
-        let mine = || ctx.db.count("SELECT COUNT(*) AS mine FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual','pending')", params![person, f.day]);
-        if !trusted && mine()? >= BUGS_PER_PERSON_PER_DAY {
-            return Ok(false);
+        if !ctx.flags.issue_filer {
+            // When the issue filer is disabled/unconfigured, enforce only the separate local-manual caps
+            // (including in-flight 'pending' rows to prevent TOCTOU races) so pre-dispatch fallback receipts
+            // never touch the GitHub filing budget (#61796).
+            if !trusted {
+                let local_mine = ctx.db.count(
+                    "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('manual-local', 'pending')",
+                    params![person, f.day],
+                )?;
+                if local_mine >= BUGS_PER_PERSON_PER_DAY {
+                    return Ok(Some("bug-reports-manual-per-person-per-day"));
+                }
+            }
+            let local_all = ctx.db.count(
+                "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome IN ('manual-local', 'pending')",
+                params![f.day],
+            )?;
+            if local_all >= BUGS_MANUAL_LOCAL_PER_DAY {
+                return Ok(Some("bug-reports-manual-global-per-day"));
+            }
+        } else if !trusted {
+            let mine = ctx.db.count(
+                "SELECT COUNT(*) AS mine FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual','pending')",
+                params![person, f.day],
+            )?;
+            if mine >= BUGS_PER_PERSON_PER_DAY {
+                return Ok(Some("bug-reports-per-person-per-day"));
+            }
         }
         ctx.db.run(
             "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
             params![f.id, person, f.day, f.component(), text_of(&f.clean, "severity"), f.title, ctx.now_iso()],
         )?;
-        Ok(true)
+        Ok(None)
     })?;
-    if !reserved {
-        return limited("bug-reports-per-person-per-day");
+    if let Some(reason) = reserved {
+        return limited(reason);
     }
     let check = open_issues_search_url(&ctx.config.content_repo, &f.title);
     if !ctx.flags.issue_filer {

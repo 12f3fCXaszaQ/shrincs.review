@@ -57,8 +57,12 @@ pub fn is_badge(ctx: &Ctx, id: i64) -> bool {
 }
 
 /// Listed in the maintainer-curated conflicts register (governance/conflicts.yaml, REQ-204). No self-declarations (ADR 0019).
+/// SEC-30: When `c.id` is set, match exclusively by numeric GitHub ID; only fall back to `c.login` when `c.id` is absent.
 pub fn is_conflicted(ctx: &Ctx, p: &PersonRow) -> Res<bool> {
-    let listed = ctx.governance.conflicts.iter().any(|c| c.id == Some(p.id) || c.login.as_ref().is_some_and(|l| !l.is_empty() && l.to_lowercase() == p.login.to_lowercase()));
+    let listed = ctx.governance.conflicts.iter().any(|c| match c.id {
+        Some(id) => id == p.id,
+        None => c.login.as_ref().is_some_and(|l| !l.is_empty() && l.eq_ignore_ascii_case(&p.login)),
+    });
     Ok(listed || is_implementer_id(ctx, p.id)?)
 }
 
@@ -293,7 +297,7 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
         accepted_distinct_days: distinct_days(&mut accepted.iter().map(|e| &e.at)),
         matched_reviews: 0.0, matched_distinct_days: 0.0, match_rate: 0.0, independence_violations: 0.0,
         centipoints: entries.iter().map(|e| e.centipoints).sum(),
-        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted").count() as f64,
+        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted" && !reversed.contains(&e.seq)).count() as f64,
         findings_accepted: entries.iter().filter(|e| e.event == "finding-accepted" && !reversed.contains(&e.seq)).count() as f64,
         ..ProjectInputs::default()
     }, latest_credit_reversal_at)
@@ -670,21 +674,39 @@ fn fourth_matched_review_at(ctx: &Ctx, reviewer: i64, start: Ms, needed: f64) ->
 }
 
 /// Earliest ledger event at which the current adverse condition first became true (stable when no marker was stored).
+/// Pre-filters adverse rows overturned by `event = 'reversal'` (and their matching reversal rows) while keeping
+/// `reconcile-adjust` sequential, so a transient immediately-overturned trigger never anchors `start` early and
+/// shortens probation, while a later repricing still preserves the original served pause anchor.
 fn first_probation_trigger_at<'a>(entries: &'a [LedgerInputRow], pol: &ProbationPolicy) -> Option<&'a str> {
-    let (mut centipoints, mut refuted) = (0.0, 0);
+    let reversed_by_reversal: HashSet<i64> = entries
+        .iter()
+        .filter(|e| e.event == REVERSAL_EVENT)
+        .filter_map(|e| e.reverses)
+        .collect();
+    let overturned_adverse: HashSet<i64> = entries
+        .iter()
+        .filter(|e| (e.event == "finding-refuted" || e.centipoints < 0.0) && reversed_by_reversal.contains(&e.seq))
+        .map(|e| e.seq)
+        .collect();
+    let mut centipoints = 0.0;
+    let mut refuted: HashSet<i64> = HashSet::new();
     let mut accepted: HashSet<i64> = HashSet::new();
     for e in entries {
-        centipoints += e.centipoints;
-        if e.event == "finding-refuted" {
-            refuted += 1;
+        if overturned_adverse.contains(&e.seq) || (e.event == REVERSAL_EVENT && e.reverses.is_some_and(|s| overturned_adverse.contains(&s))) {
+            continue;
         }
+        centipoints += e.centipoints;
         if let Some(seq) = e.reverses {
+            refuted.remove(&seq);
             accepted.remove(&seq);
+        }
+        if e.event == "finding-refuted" {
+            refuted.insert(e.seq);
         }
         if e.event == "finding-accepted" {
             accepted.insert(e.seq);
         }
-        if pol.triggered(centipoints, f64::from(refuted), accepted.len() as f64) {
+        if pol.triggered(centipoints, refuted.len() as f64, accepted.len() as f64) {
             return Some(&e.at);
         }
     }
@@ -721,9 +743,22 @@ pub fn probation(ctx: &Ctx, p: &PersonRow) -> Res<Option<String>> {
         if !condition {
             return Ok(None);
         }
-        // Earliest refutation strictly after a served pause boundary that can start a genuinely new pause.
+        // Earliest active non-repriced refutation strictly after a served pause boundary that can start a genuinely new pause.
+        // Only suppress a follow-up refutation on the same subject when an earlier refutation on that subject (at <= end)
+        // was repriced via `reconcile-adjust` after `end`, so genuine round-2 re-refutations after an overturned
+        // round-1 `reversal` are NOT suppressed (#58284).
+        let end_iso = iso(end);
         let next = ctx.db.get::<String>(
-            "SELECT at FROM ledger WHERE person = ? AND event = 'finding-refuted' AND at > ? ORDER BY at ASC, seq ASC LIMIT 1", params![p.id, iso(end)],
+            "SELECT at FROM ledger
+             WHERE person = ? AND event = 'finding-refuted' AND at > ?
+               AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.reverses = ledger.seq)
+               AND NOT EXISTS (
+                   SELECT 1 FROM ledger prev
+                   WHERE prev.person = ledger.person AND prev.event = 'finding-refuted' AND prev.subject = ledger.subject AND prev.at <= ?
+                     AND EXISTS (SELECT 1 FROM ledger adj WHERE adj.reverses = prev.seq AND adj.event = 'reconcile-adjust' AND adj.at > ?)
+               )
+             ORDER BY at ASC, seq ASC LIMIT 1",
+            params![p.id, end_iso, end_iso, end_iso],
         )?;
         match next.and_then(|at| js::parse_date(&at)).filter(|at| *at > start) { Some(at) => start = at, None => return Ok(None) }
     }
@@ -787,7 +822,8 @@ pub fn limits(ctx: &Ctx, p: &PersonRow, on_probation: Option<bool>) -> Res<Limit
     // or expiries stop counting toward `lease_penalty` without mutating historical leases or exempting future hoarding.
     let reset = get_control(ctx, &format!("penalty-reset:{}", p.id))?.and_then(|c| c.value.get("since")?.as_str().map(str::to_owned)).filter(|s| *s > window_since);
     // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
-    // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7).
+    // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7), unless the policy caps them with
+    // `exempt_release_cap_per_24h`: those beyond the cap in a rolling 24 h then count (SEC-15).
     let excluded = ["submitted", "already-reported", GUARDRAIL_REASON].map(str::to_owned).into_iter().chain(strings(ctx.policy.at(&["leases", "system_release_reasons"])));
     let (op, since) = match &reset { Some(s) => (">", s), None => (">=", &window_since) };
     let expiries = ctx.db.count(&format!("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'expired' AND ended_at {op} ?"), params![p.id, since])?;
@@ -796,7 +832,26 @@ pub fn limits(ctx: &Ctx, p: &PersonRow, on_probation: Option<bool>) -> Res<Limit
         "SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason NOT IN {} AND ended_at {op} {}",
         a.put(p.id), a.list(excluded), a.put(since.clone()),
     );
-    let releases = ctx.db.count(&sql, a.params())?;
+    let mut releases = ctx.db.count(&sql, a.params())?;
+    let exempt_cap = crate::leases::exempt_release_cap(ctx);
+    let exempt_rows = if exempt_cap.is_none() { vec![] } else {
+        ctx.db.all::<String>(
+            &format!("SELECT ended_at FROM leases WHERE holder = ? AND state = 'released' AND release_reason IN ('already-reported', ?) AND ended_at {op} ? ORDER BY ended_at ASC"),
+            params![p.id, GUARDRAIL_REASON, since],
+        )?
+    };
+    let mut free_in_24h: std::collections::VecDeque<Ms> = std::collections::VecDeque::new();
+    for at in exempt_rows {
+        let Some(ts) = js::parse_date(&at) else { continue };
+        while free_in_24h.front().is_some_and(|&prev| ts - prev >= DAY) {
+            free_in_24h.pop_front();
+        }
+        if exempt_cap.is_some_and(|cap| (free_in_24h.len() as f64) < cap) {
+            free_in_24h.push_back(ts);
+        } else {
+            releases += 1;
+        }
+    }
     let schnitzel = is_schnitzel(ctx, p.id)?;
     let penalty = !schnitzel && (expiries as f64 > hoarding("expiries_per_7d") || releases as f64 > hoarding("non_submitted_releases_per_7d"));
     let th = throughput(ctx, p, penalty, on_probation)?;

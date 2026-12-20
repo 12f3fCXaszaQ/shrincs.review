@@ -873,14 +873,12 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
         if v.is_finite() && v > 0.0 { v } else { 0.0 }
     };
     let now = ctx.now();
-    let mut designation_count = 0usize;
     ctx.db.each(
         "SELECT object, kind, content_hash, verdict, severity, confidence, duplicate_of, effect, confirmed_by, at,
                 proof_related, prover_verified_by, finding_hash,
                 CASE WHEN verdict = 'valid' AND (substr(object, 1, 4) = 'TVS-' OR substr(object, 1, 4) = 'ADP-')
                      THEN reasoning ELSE '' END AS reasoning
          FROM designations ORDER BY object", [], |row| {
-            designation_count += 1;
             let (object, kind, content_hash, verdict) = (row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?);
             let severity = row.maybe_text(4)?;
             let confidence: f64 = row.get(5)?;
@@ -927,21 +925,21 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
     )? {
         hopt(&mut h, subject.as_deref()); hi(&mut h, count);
     }
-    if designation_count > 0 {
-        for (id, at) in ctx.db.all::<(String, Option<String>)>(
-            "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
-             FROM lease_ids i JOIN leases l ON l.id = i.lease LEFT JOIN submissions s ON s.lease = l.id
-             WHERE i.id LIKE 'REV-%' GROUP BY i.id, l.id, l.ended_at ORDER BY i.id, l.id", [],
-        )? {
-            hstr(&mut h, &id); hopt(&mut h, at.as_deref());
-        }
-        // ReviewTimes::read only takes server-recorded timestamps (source != 'repo'), so repo front-matter dates
-        // changing in review_history cannot change the desired ledger.
-        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>(
-            "SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND source != 'repo' ORDER BY reviewer, subject, at", [],
-        )? {
-            hi(&mut h, reviewer); hstr(&mut h, &subject); hstr(&mut h, &at);
-        }
+    // #55134: Server-recorded review timestamps govern pair-cap ordering for finding and object reviews even
+    // when no auto-review designations exist, so always include them in the settlement cache fingerprint.
+    for (id, at) in ctx.db.all::<(String, Option<String>)>(
+        "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+         FROM lease_ids i JOIN leases l ON l.id = i.lease LEFT JOIN submissions s ON s.lease = l.id
+         WHERE i.id LIKE 'REV-%' GROUP BY i.id, l.id, l.ended_at ORDER BY i.id, l.id", [],
+    )? {
+        hstr(&mut h, &id); hopt(&mut h, at.as_deref());
+    }
+    // ReviewTimes::read only takes server-recorded timestamps (source != 'repo'), so repo front-matter dates
+    // changing in review_history cannot change the desired ledger.
+    for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>(
+        "SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND source != 'repo' ORDER BY reviewer, subject, at", [],
+    )? {
+        hi(&mut h, reviewer); hstr(&mut h, &subject); hstr(&mut h, &at);
     }
     for (id, subject, slots, round) in ctx.db.all::<(String, String, f64, i64)>(
         "SELECT id, subject, slots, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject IS NOT NULL AND subject_round IS NOT NULL ORDER BY id", [],
@@ -1187,4 +1185,65 @@ pub fn follow_up_credit(ctx: &Ctx, bundles: &[FindingBundle], outcomes: &[Findin
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::{loader, model::RepoContent},
+        context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+        util::Ms,
+    };
+
+    struct FixedClock;
+    impl Host for FixedClock {
+        fn now(&self) -> Ms { 1_797_400_000_000 }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0x55; n] }
+    }
+    struct NoOutbound;
+    impl Outbound for NoOutbound {
+        fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    #[test]
+    fn issue_55134_fingerprint_invalidates_on_review_time_without_designations() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let repo = Arc::new(RepoContent::default());
+        let content = Content {
+            policy: loader::load_policy(root).unwrap().into(),
+            governance: loader::load_governance(root).unwrap().into(),
+            repo: Some(repo.clone()),
+            repo_root: root.to_string_lossy().into_owned().into(),
+        };
+        let app = Arc::new(App::new(
+            Box::new(FixedClock), Box::new(NoOutbound), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+
+        assert_eq!(ctx.db.count("SELECT COUNT(*) FROM designations", []).unwrap(), 0);
+        let fp1 = settlement_rest_key(&ctx, &repo).unwrap();
+
+        // Adding a server-recorded review_history timestamp must invalidate the settlement fingerprint even with 0 designations.
+        ctx.db.run(
+            "INSERT INTO review_history (reviewer, author, subject, at, source, violation)
+             VALUES (7, 1, 'FND-000001', '2026-12-05T10:00:00Z', 'api', 0)",
+            [],
+        ).unwrap();
+        let fp2 = settlement_rest_key(&ctx, &repo).unwrap();
+        assert_ne!(fp1, fp2);
+
+        // Adding a repo-sourced review_history row must NOT affect the fingerprint (contributor front-matter).
+        ctx.db.run(
+            "INSERT INTO review_history (reviewer, author, subject, at, source, violation)
+             VALUES (8, 1, 'FND-000002', '2026-12-05T11:00:00Z', 'repo', 0)",
+            [],
+        ).unwrap();
+        let fp3 = settlement_rest_key(&ctx, &repo).unwrap();
+        assert_eq!(fp2, fp3);
+    }
 }

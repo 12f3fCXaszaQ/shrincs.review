@@ -16,7 +16,7 @@ use crate::{
         FOCUS_FAMILY_RELAXATION_HOURS, FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX,
         is_focus_lab_task, is_focus_symposium_task, is_focus_synthesis_task, merged_focus_lab_leases,
     },
-    issue_map::{CallerFilterInput, suggest_alternatives}, js, lint::lint_text,
+    issue_map::{CallerFilterInput, suggest_alternatives}, js, lint::lint_text, linked_accounts::linked_accounts,
     people::{PersonRow, effective_tier, is_badge, is_conflicted, limits, new_account_allowance, on_probation, person_row, require_person, sync_exception},
     replenish::{is_sourcing, replenish, sourcing_progress, sourcing_refusal},
     tasks::{
@@ -24,7 +24,7 @@ use crate::{
         answer_record_lease, answered_duplicate_index, answered_or_pending_task_ids, derive_ctx, has_pending_answer, live_state, memoized_reads, next_id, question_pick_embargo, record_review_history,
         settle_answered, single_answer_kinds, task_display_title, task_duplicate_texts, task_row, unique_pin_ids, withheld, withheld_sets,
     },
-    throughput::{is_schnitzel, throughput},
+    throughput::{LEASE_HAS_HOLDER_PR_SQL, is_schnitzel, throughput},
     util::{
         ApiError, Category, DAY, Error, GUARDRAIL_REASON, HOUR, MIN, Ms, Object, Res, canonical, fail, hex, iso, not_found, numbers, parse_json, parse_json_or, parse_object, sev_rank, sha256,
         string_array, strings, tier_rank,
@@ -333,11 +333,17 @@ pub struct StuckState {
     pub release_at: String,
 }
 
-/// Whether an active lease is stuck (policy leases.stuck). Progress is a note that does not say blocked/waiting, or a
-/// linked submission; heartbeats are not progress. A note says blocked only when its type is in `blocked_note_types`
-/// (policy: `obstacle`; absent = every type) and its text matches `blocked_note_pattern`, so a progress note such as
-/// "no longer blocked" is progress (issue 356). None when the rule is off, the lease has a submission, or it is not
-/// stuck yet.
+fn says_unblocked(content: &str) -> bool {
+    static UNBLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)\b(no longer|not|unblocked|resolved)\s+(blocked|waiting|stuck)\b|\bunblocked\b").unwrap());
+    UNBLOCKED.is_match(content)
+}
+
+/// Whether an active lease is stuck (policy leases.stuck). Progress is a note that does not say blocked/waiting, or an
+/// open/merged linked submission; heartbeats are not progress. A note says blocked only when its type is in
+/// `blocked_note_types` (policy: `obstacle`; absent = every type) and its text matches `blocked_note_pattern`, so a
+/// progress note such as "no longer blocked" is progress (issue 356). Identical consecutive `progress` notes and
+/// repeated waiting/stuck `progress` notes do not advance the no-progress timer (#61385). None when the rule is off,
+/// the lease has an open/merged submission, or it is not stuck yet.
 pub fn stuck_state(ctx: &Ctx, l: &LeaseRow, now: Ms) -> Res<Option<StuckState>> {
     let Some(rule) = ctx.policy.at(&["leases", "stuck"]).filter(|r| js::truthy(Some(r)) && l.state == "active") else { return Ok(None) };
     if ctx.db.exists(
@@ -358,16 +364,28 @@ pub fn stuck_state(ctx: &Ctx, l: &LeaseRow, now: Ms) -> Res<Option<StuckState>> 
         None => {
             // A question accepted under a question-sourcing lease is progress too (ADR 0040): it stands in for a note.
             // Outage-recovery grace (`applyWorkerOutageGrace`, issue #28884) also advances the no-progress baseline.
-            // Consecutive progress notes with identical normalized text do not advance the no-progress clock (#61385).
+            // Consecutive progress notes with identical normalized text and repeated waiting/stuck progress notes do
+            // not advance the no-progress clock (#61385).
             let grace = lease_outage_grace_at(ctx, &l.id)?.filter(|g| !g.is_empty());
             let mut prev_norm: Option<String> = None;
+            let mut prev_progress_waiting = false;
             let mut progress_note_times = Vec::with_capacity(notes.len());
             for (kind, content, at) in &notes {
                 let norm = normalise_text(content);
-                if !(kind == "progress" && prev_norm.as_deref() == Some(norm.as_str())) {
-                    progress_note_times.push(at.clone());
+                if kind == "progress" {
+                    let waiting = pattern.find(content).is_some() && !says_unblocked(content);
+                    let duplicate_consecutive = prev_norm.as_deref() == Some(norm.as_str());
+                    let repeated_waiting = waiting && prev_progress_waiting;
+                    prev_norm = Some(norm);
+                    prev_progress_waiting = waiting;
+                    if duplicate_consecutive || repeated_waiting {
+                        continue;
+                    }
+                } else {
+                    prev_norm = Some(norm);
+                    prev_progress_waiting = false;
                 }
-                prev_norm = Some(norm);
+                progress_note_times.push(at.clone());
             }
             let last = std::iter::once(l.issued_at.clone()).chain(grace).chain(progress_note_times).chain(sourcing_progress(ctx, &l.id)?).max();
             last.and_then(|at| js::parse_date(&at)).map(|at| at + minutes("no_progress_minutes"))
@@ -439,13 +457,13 @@ pub struct EligibilityPreload {
     holder_review_subjects: HashSet<String>,
     badge_held: bool,
     clusters: Vec<Vec<i64>>,
-    /// Other members of the flagged clusters that include this person.
-    cluster_peers: HashSet<i64>,
+    /// Other accounts in the person's flagged `cluster:*` / `linked_accounts` equivalence class (SEC-29).
+    linked_peers: Vec<i64>,
     /// Subjects the person reviewed, read when the first task asks.
     reviewed: OnceCell<Vec<String>>,
-    /// Tasks on which a flagged-cluster peer holds an active or fulfilled lease.
+    /// Tasks on which any linked peer holds an active or fulfilled lease, read lazily when `linked_peers` is non-empty (SEC-29).
     peer_held: OnceCell<HashSet<String>>,
-    /// Subjects a flagged-cluster peer reviewed, read when the first review task asks.
+    /// Subjects any linked peer reviewed, read lazily when a review task asks (SEC-29).
     peer_reviewed: OnceCell<Vec<String>>,
 }
 
@@ -454,6 +472,21 @@ struct FindingAt(HashMap<String, usize>);
 impl FindingAt {
     fn of(repo: &RepoContent) -> FindingAt {
         FindingAt(repo.findings.iter().enumerate().rev().map(|(i, b)| (b.finding.id().to_owned(), i)).collect())
+    }
+}
+
+/// Primary reviewer IDs per non-finding subject in `repo.reviews`, built once per content checkout so
+/// SEC-29 linked-peer review checks stay O(1) per candidate task instead of scanning `repo.reviews` linearly.
+struct ReviewsBySubject(HashMap<String, Vec<i64>>);
+impl ReviewsBySubject {
+    fn of(repo: &RepoContent) -> ReviewsBySubject {
+        let mut map: HashMap<String, Vec<i64>> = HashMap::new();
+        for rv in &repo.reviews {
+            if let (Some(sub), Some(author)) = (rv.str("subject"), rv.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64)) {
+                map.entry(sub.to_owned()).or_default().push(author);
+            }
+        }
+        ReviewsBySubject(map)
     }
 }
 
@@ -521,32 +554,36 @@ impl EligibilityPreload {
         };
         Ok(all.iter().any(|s| subject_reviewed(s, finding)))
     }
-    /// Whether a flagged-cluster peer holds an active or fulfilled lease on `task`.
-    fn peer_holds(&self, ctx: &Ctx, task: &str) -> Res<bool> {
-        if self.cluster_peers.is_empty() {
+    /// Whether `person` is in the caller's flagged cluster or second-account equivalence class (SEC-29).
+    pub fn is_linked_peer(&self, person: i64) -> bool {
+        self.linked_peers.binary_search(&person).is_ok()
+    }
+    /// Whether any linked peer holds an active or fulfilled lease on `task` (SEC-29).
+    pub fn peer_holds(&self, ctx: &Ctx, task: &str) -> Res<bool> {
+        if self.linked_peers.is_empty() {
             return Ok(false);
         }
         let held = match self.peer_held.get() {
             Some(held) => held,
             None => {
                 let mut a = Args::default();
-                let sql = format!("SELECT DISTINCT task FROM leases WHERE state IN ('active', 'fulfilled') AND holder IN {}", a.list(self.cluster_peers.iter().copied()));
+                let sql = format!("SELECT DISTINCT task FROM leases WHERE state IN ('active', 'fulfilled') AND holder IN {}", a.list(self.linked_peers.iter().copied()));
                 let rows: HashSet<String> = ctx.db.all::<String>(&sql, a.params())?.into_iter().collect();
                 self.peer_held.get_or_init(|| rows)
             }
         };
         Ok(held.contains(task))
     }
-    /// Whether a flagged-cluster peer reviewed `finding` or a round of it.
+    /// Whether any linked peer reviewed `finding` or a round of it in `review_history` (SEC-29).
     fn peer_reviewed(&self, ctx: &Ctx, finding: &str) -> Res<bool> {
-        if self.cluster_peers.is_empty() || finding.is_empty() {
+        if self.linked_peers.is_empty() || finding.is_empty() {
             return Ok(false);
         }
         let all = match self.peer_reviewed.get() {
             Some(all) => all,
             None => {
                 let mut a = Args::default();
-                let sql = format!("SELECT DISTINCT subject FROM review_history WHERE reviewer IN {}", a.list(self.cluster_peers.iter().copied()));
+                let sql = format!("SELECT DISTINCT subject FROM review_history WHERE reviewer IN {}", a.list(self.linked_peers.iter().copied()));
                 let rows = ctx.db.all::<String>(&sql, a.params())?;
                 self.peer_reviewed.get_or_init(|| rows)
             }
@@ -584,11 +621,7 @@ pub fn preload_eligibility(ctx: &Ctx, person: i64) -> Res<EligibilityPreload> {
         [person],
     )?;
     let clusters = clusters(ctx)?;
-    let cluster_peers: HashSet<i64> = clusters.iter()
-        .filter(|m| m.contains(&person))
-        .flat_map(|m| m.iter().copied())
-        .filter(|id| *id != person)
-        .collect();
+    let linked_peers = linked_accounts(ctx, ctx.repo.as_deref())?.peers_of(person);
     let mut holder_active_or_fulfilled = HashSet::new();
     let mut holder_any = HashSet::new();
     let mut holder_active_review_subjects = HashSet::new();
@@ -614,7 +647,7 @@ pub fn preload_eligibility(ctx: &Ctx, person: i64) -> Res<EligibilityPreload> {
     }
     Ok(EligibilityPreload {
         holder_active_or_fulfilled, holder_any, holder_active_review_subjects, holder_review_subject_rounds, holder_review_subjects,
-        badge_held: is_badge(ctx, person), clusters, cluster_peers, reviewed: OnceCell::new(),
+        badge_held: is_badge(ctx, person), clusters, linked_peers, reviewed: OnceCell::new(),
         peer_held: OnceCell::new(), peer_reviewed: OnceCell::new(),
     })
 }
@@ -705,7 +738,7 @@ pub fn ineligible_with_agent(
         return Ok(None);
     }
     let authors = numbers(Some(&parse_json(Some(&t.subject_authors))));
-    let in_cluster = || pre.clusters.iter().any(|m| m.contains(&p.id) && authors.iter().any(|a| m.contains(a)));
+    let in_cluster = || authors.iter().any(|a| pre.linked_peers.contains(a)) || pre.clusters.iter().any(|m| m.contains(&p.id) && authors.iter().any(|a| m.contains(a)));
     let subject = t.subject.as_deref().unwrap_or("");
     // ADR 0033: a follow-up's auto task is for others; the asker (subject_authors) cannot claim it.
     // The same holds for implementer focus symposium tasks (`<IMN>#focus` and `<IMN>#focus-synthesis`, ADR 0025)
@@ -730,6 +763,10 @@ pub fn ineligible_with_agent(
     let review = is_review_kind(ctx, &t.kind)?;
     if if review { &pre.holder_any } else { &pre.holder_active_or_fulfilled }.contains(&t.id) {
         return no("independence:already-holds-slot");
+    }
+    // SEC-29: Enforce at most one active/fulfilled lease per flagged `cluster:*` / `linked_accounts` class on any task.
+    if pre.peer_holds(ctx, &t.id)? {
+        return no("independence:flagged-cluster");
     }
     if !review {
         return Ok(None);
@@ -763,7 +800,14 @@ pub fn ineligible_with_agent(
         }
     }
     let peer_subject = base_review_subject(subject);
-    if in_cluster() || pre.peer_holds(ctx, &t.id)? || pre.peer_reviewed(ctx, peer_subject)? {
+    let peer_in_repo = !pre.linked_peers.is_empty() && !peer_subject.is_empty() && ctx.repo.as_ref().is_some_and(|r| {
+        let in_finding = r.memo.get(|| FindingAt::of(r)).0.get(peer_subject).and_then(|&i| r.findings.get(i))
+            .is_some_and(|b| b.reviews.iter().any(|rv| rv.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64).is_some_and(|a| pre.is_linked_peer(a))));
+        let in_reviews = r.memo.get(|| ReviewsBySubject::of(r)).0.get(peer_subject)
+            .is_some_and(|authors| authors.iter().any(|&a| pre.is_linked_peer(a)));
+        in_finding || in_reviews
+    });
+    if in_cluster() || pre.peer_reviewed(ctx, peer_subject)? || peer_in_repo {
         return no("independence:flagged-cluster");
     }
     if t.badge_slots > 0.0 && !pre.badge_held && !free_slots(ctx, t)?.iter().any(|s| *s as f64 > t.badge_slots) {
@@ -872,9 +916,14 @@ pub fn review_debt(ctx: &Ctx, p: &PersonRow) -> Res<f64> {
     }
     let findings = ctx.db.count(&sql, a.params())?;
     let mut a = Args::default();
-    let mut sql = format!("SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'fulfilled' AND kind IN {}", a.put(p.id), a.list(ctx.policy.strings(&["leases", "review_kinds"])));
+    // SEC-15: Count only fulfilled review leases backed by a verified open/merged PR authored by the holder.
+    let mut sql = format!(
+        "SELECT COUNT(*) AS n FROM leases l WHERE l.holder = {} AND l.state = 'fulfilled' AND l.kind IN {} AND {LEASE_HAS_HOLDER_PR_SQL}",
+        a.put(p.id),
+        a.list(ctx.policy.strings(&["leases", "review_kinds"])),
+    );
     if let Some(since) = &since {
-        sql += &format!(" AND COALESCE(ended_at, issued_at) >= {}", a.put(since.clone()));
+        sql += &format!(" AND COALESCE(l.ended_at, l.issued_at) >= {}", a.put(since.clone()));
     }
     let reviews = ctx.db.count(&sql, a.params())?;
     Ok(((findings as f64 - rule("free_findings")) * rule("reviews_per_finding") - reviews as f64).max(0.0))
@@ -2500,9 +2549,10 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
         Some(sid) => format!("Assigned {kind} of {sid}. Follow protocol/templates/{kind}.md.", kind = t.kind).into(),
         None => if trusted { t.scope.as_str().into() } else { wrap(&t.scope) },
     };
+    let legacy_misalignment_title = t.subject.as_deref().is_some_and(|s| s.ends_with(crate::graveyard_mission::MISALIGNMENT_SUFFIX)) && t.title.contains(": ");
     let title: Value = match routed {
         Some(sid) => format!("Review {sid} (round {})", t.subject_round.unwrap_or(1)).into(),
-        None => if trusted { task_display_title(&t).into() } else { wrap(&t.title) },
+        None => if trusted && !legacy_misalignment_title { task_display_title(&t).into() } else { wrap(&t.title) },
     };
     let subject = packet_subject(ctx, &t, sid, independent, &boundary)?;
     let reserved = ctx.db.all::<String>("SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", [&l.id])?;
@@ -2800,9 +2850,14 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
             return lease_state_error(&l);
         }
         // "submitted" exempts the release from the REQ-216 cooldown, the same-task cooldown and the slot penalty, so it
-        // needs a PR: a linked submission, or an open or merged PR the gate recorded under this lease (protocol 6.10).
+        // requires a verified open or merged PR authored by the holder in `prs` (either bound by `prs.lease` or joined
+        // through `submissions`), not merely an unverified `submissions` row (SEC-15).
         if reason == "submitted" && !ctx.db.exists(
-            "SELECT 1 AS x FROM submissions WHERE lease = ?1 UNION ALL SELECT 1 AS x FROM prs WHERE lease = ?1 AND author = ?2 AND state IN ('open', 'merged') LIMIT 1", params![l.id, l.holder],
+            "SELECT 1 AS x FROM prs WHERE lease = ?1 AND author = ?2 AND state IN ('open', 'merged')
+             UNION ALL
+             SELECT 1 AS x FROM submissions s JOIN prs p ON p.pr = s.pr WHERE s.lease = ?1 AND p.author = ?2 AND p.state IN ('open', 'merged')
+             LIMIT 1",
+            params![l.id, l.holder],
         )? {
             return bad_input("submitted-without-pr".into());
         }
@@ -2851,27 +2906,46 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
     })
 }
 
+/// `leases.exempt_release_cap_per_24h`: how many `guardrail` and `already-reported` releases a person has free in 24 hours.
+/// Without the key, or with a negative number, all of them are free.
+pub(crate) fn exempt_release_cap(ctx: &Ctx) -> Option<f64> {
+    ctx.policy.num(&["leases", "exempt_release_cap_per_24h"]).filter(|n| *n >= 0.0)
+}
+
 /// REQ-216: non-submitted review releases beyond the cap impose a Next-task cooldown. With
 /// `hoarding.cooldown_release_reasons` set, only those reasons count (launch phase: the holder's own cannot-assess,
-/// time-exhausted and other; not sweep releases, out-of-scope or blocked-*; ADR 0037, issue 356). An
-/// `invalid-submission` release from orphan reconciliation is always counted. Returns its end.
+/// time-exhausted and other; not sweep releases, out-of-scope or blocked-*; ADR 0037, issue 356).
+/// SEC-15: `invalid-submission` from orphan 404 reconciliation always triggers cooldown on a review lease. So do
+/// `guardrail`/`already-reported` releases beyond `exempt_release_cap_per_24h`, when the policy sets that. Returns its end.
 pub(crate) fn review_release_cooldown(ctx: &Ctx, person: i64, l: &LeaseRow, reason: &str, now: Ms, request_id: &str) -> Res<Option<String>> {
     let rule = |k: &str| ctx.policy.at(&["leases", "hoarding", k]);
     let counted = rule("cooldown_release_reasons").filter(|v| js::truthy(Some(v))).map(|v| strings(Some(v)));
-    let counts = reason == "invalid-submission" || counted.as_ref().is_none_or(|c| c.iter().any(|r| r == reason));
-    if is_schnitzel(ctx, person)? || !is_review_kind(ctx, &l.kind)? || reason == "submitted" || !counts {
+    if is_schnitzel(ctx, person)? || !is_review_kind(ctx, &l.kind)? || reason == "submitted" {
         return Ok(None);
     }
-    let mut a = Args::default();
-    let mut sql = format!("SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason != 'submitted'", a.put(person));
-    if let Some(mut c) = counted {
-        if !c.iter().any(|r| r == "invalid-submission") {
-            c.push("invalid-submission".into());
+    let over = if reason == "invalid-submission" {
+        true
+    } else if let Some(exempt_cap) = exempt_release_cap(ctx).filter(|_| reason == GUARDRAIL_REASON || reason == "already-reported") {
+        let exempt_24h = ctx.db.count(
+            "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason IN ('already-reported', ?) AND ended_at >= ?",
+            params![person, GUARDRAIL_REASON, iso(now - DAY)],
+        )?;
+        (exempt_24h as f64) > exempt_cap
+    } else {
+        if counted.as_ref().is_some_and(|c| !c.iter().any(|r| r == reason)) {
+            return Ok(None);
         }
-        sql += &format!(" AND release_reason IN {}", a.list(c));
-    }
-    sql += &format!(" AND ended_at >= {} AND kind IN {}", a.put(iso(now - DAY)), a.list(ctx.policy.strings(&["leases", "review_kinds"])));
-    let over = ctx.db.count(&sql, a.params())? as f64 > js::number_of(rule("cannot_assess_per_24h"));
+        let mut a = Args::default();
+        let mut sql = format!("SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason != 'submitted'", a.put(person));
+        if let Some(mut c) = counted {
+            if !c.iter().any(|r| r == "invalid-submission") {
+                c.push("invalid-submission".into());
+            }
+            sql += &format!(" AND release_reason IN {}", a.list(c));
+        }
+        sql += &format!(" AND ended_at >= {} AND kind IN {}", a.put(iso(now - DAY)), a.list(ctx.policy.strings(&["leases", "review_kinds"])));
+        ctx.db.count(&sql, a.params())? as f64 > js::number_of(rule("cannot_assess_per_24h"))
+    };
     if !over {
         return Ok(None);
     }

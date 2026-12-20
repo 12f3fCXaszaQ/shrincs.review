@@ -707,35 +707,42 @@ fn listed(ctx: &Ctx, list: &str, kind: &str) -> bool {
 }
 
 /// Fast O(1) pre-parsed check matching `ineligible` for non-review, non-sourcing, non-unsolicited map tasks.
-fn fast_ineligible(ctx: &Ctx, item: &IndexedOpenTask, k: &KnownCaller, caller: &CallerOverlay, cap: &Capability) -> Option<&'static str> {
+fn fast_ineligible(ctx: &Ctx, item: &IndexedOpenTask, k: &KnownCaller, caller: &CallerOverlay, cap: &Capability) -> Res<Option<&'static str>> {
     if k.tier_rank < needed_tier(ctx, &item.row.min_tier) {
-        return Some("tier");
+        return Ok(Some("tier"));
     }
     if k.conflicted {
-        return Some("conflict");
+        return Ok(Some("conflict"));
     }
     if k.on_probation && listed(ctx, "finding_producing_kinds", &item.row.kind) {
-        return Some("probation");
+        return Ok(Some("probation"));
     }
     if let Some(why) = missing_capability(item, caller, cap, false) {
-        return Some(why);
+        return Ok(Some(why));
     }
     let s = item.subject();
-    if item.row.synthetic == 1 && (s.starts_with("LEAD-auto-") || s.ends_with("#focus") || s.ends_with("#focus-synthesis") || s.ends_with("#question")) {
+    if item.row.synthetic == 1
+        && (s.starts_with("LEAD-auto-") || s.ends_with("#focus") || s.ends_with("#focus-synthesis") || s.ends_with("#question") || is_misalignment_task(&item.row))
+    {
         if item.subject_authors.contains(&k.person.id) {
-            return Some("independence:own-question");
+            return Ok(Some("independence:own-question"));
         }
-        if k.clusters.iter().any(|members| item.subject_authors.iter().any(|a| members.contains(a))) {
-            return Some("independence:flagged-cluster");
+        if item.subject_authors.iter().any(|&a| k.preload.is_linked_peer(a))
+            || k.clusters.iter().any(|members| item.subject_authors.iter().any(|a| members.contains(a)))
+        {
+            return Ok(Some("independence:flagged-cluster"));
         }
     }
     if k.preload.holds(&item.row.id)
         || (listed(ctx, "review_kinds", &item.row.kind)
             && k.preload.holds_review_subject(item.subject(), item.row.subject_round))
     {
-        return Some("independence:already-holds-slot");
+        return Ok(Some("independence:already-holds-slot"));
     }
-    None
+    if k.preload.peer_holds(ctx, &item.row.id)? {
+        return Ok(Some("independence:flagged-cluster"));
+    }
+    Ok(None)
 }
 
 /// "track" or "tools"; for an anonymous caller the tools are looked at first.
@@ -793,7 +800,7 @@ fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller:
     if k.review_debt_blocks_findings && listed(ctx, "finding_producing_kinds", &item.row.kind) && !is_directed(ctx, Some(id), &item.row.kind, item.row.priority)? {
         return because("review-debt");
     }
-    match fast_ineligible(ctx, item, k, caller, cap) {
+    match fast_ineligible(ctx, item, k, caller, cap)? {
         None => Ok((None, false)),
         Some("tools" | "track") if !caller.has_explicit_capability => Ok((None, true)),
         Some(why) => because(why),
