@@ -404,3 +404,44 @@ describe("witness.json manifest validation (shrincs-witness/1)", () => {
     expect(badExit.issues.map((i) => i.rule)).toContain("witness.expected-exit");
   });
 });
+
+describe("patron_funding front-matter attribution (ADR 5101)", () => {
+  const validPatron = {
+    provider: "numes",
+    patrons: [
+      { patron_id: "PAT-000001", share_bps: 6000, handle: "alice" },
+      { patron_id: "PAT-000002", share_bps: 4000 },
+    ],
+  };
+
+  it("accepts valid single-patron and co-funded patron_funding on constructive records", () => {
+    expect(rules("finding", "findings/FND-000001/finding.md", { ...findingData("FND-000001"), patron_funding: validPatron })).toEqual([]);
+  });
+
+  it("rejects share_bps not summing to 10000 and duplicate patron_ids", () => {
+    expect(
+      rules("finding", "findings/FND-000001/finding.md", {
+        ...findingData("FND-000001"),
+        patron_funding: { provider: "maple", patrons: [{ patron_id: "PAT-000001", share_bps: 9000 }] },
+      }),
+    ).toContain("patron_funding.shares-sum");
+
+    expect(
+      rules("finding", "findings/FND-000001/finding.md", {
+        ...findingData("FND-000001"),
+        patron_funding: {
+          provider: "numes",
+          patrons: [
+            { patron_id: "PAT-000001", share_bps: 5000 },
+            { patron_id: "PAT-000001", share_bps: 5000 },
+          ],
+        },
+      }),
+    ).toContain("patron_funding.duplicate-patron");
+  });
+
+  it("forbids patron_funding on quorum review records with a hard error (anti-quorum invariant)", () => {
+    const r = reviewRec("FND-000001", 2, "valid");
+    expect(rules("review", r.path, { ...r.data, patron_funding: validPatron })).toContain("patron_funding.disallowed-kind");
+  });
+});

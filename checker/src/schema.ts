@@ -167,6 +167,16 @@ const MISALIGNMENT_ORIGIN = opt(object({
   false_claim: opt(maxLen(500)),
 }, { closed: true }));
 
+/** Optional Patron-funded compute attribution (ADR 5101). Excluded from contributor centipoints and weekly BTC prizes; never allowed on review or decision records. */
+const PATRON_FUNDING = opt(object({
+  provider: req(pattern(/^[a-z0-9][a-z0-9-]{1,31}$/, "a lowercase provider slug such as numes or maple")),
+  patrons: req(array(object({
+    patron_id: req(pattern(/^PAT-\d{6,}$/, "a PAT-NNNNNN patron ID")),
+    share_bps: req(int(1, 10000)),
+    handle: opt(maxLen(64)),
+  }, { closed: true }), { min: 1, max: 32 })),
+}, { closed: true }));
+
 const FINDING: Record<string, FieldSpec> = {
   ...common("finding", ids("FND")),
   baseline: req(BASELINE),
@@ -189,6 +199,7 @@ const FINDING: Record<string, FieldSpec> = {
   // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
   review_round: opt(int(1, 2)),
   misalignment_origin: MISALIGNMENT_ORIGIN,
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -292,6 +303,7 @@ const LEAD: Record<string, FieldSpec> = {
   state: req(oneOf(["proposed", "open", "investigating", "produced-findings", "null-result", "dropped"])),
   resulting_tasks: opt(array(ids("TASK"))),
   resulting_findings: opt(array(ids("FND"))),
+  patron_funding: PATRON_FUNDING,
 };
 
 const GRAVEYARD: Record<string, FieldSpec> = {
@@ -306,6 +318,7 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   lease: opt(ids("LSE")),
   task: opt(ids("TASK")),
   promoted_to_finding: opt(ids("FND")),
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -362,6 +375,7 @@ const PROOF: Record<string, FieldSpec> = {
   model_scope: req(oneOf(["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
   origin: req(pattern(new RegExp(`^(?:original|upstream:PIN-(?:R\\d+|EXT)-${PIN_KEY_SRC})$`), "original or upstream:<PIN>")),
   assumptions: req(array(str)),
+  patron_funding: PATRON_FUNDING,
 };
 
 const VECTORS: Record<string, FieldSpec> = {
@@ -371,6 +385,7 @@ const VECTORS: Record<string, FieldSpec> = {
   generator: req(str),
   count: req(int(0)),
   data: opt(str),
+  patron_funding: PATRON_FUNDING,
 };
 
 const ADAPTER: Record<string, FieldSpec> = {
@@ -380,6 +395,7 @@ const ADAPTER: Record<string, FieldSpec> = {
   build_recipe: req(str),
   operations: req(array(str, { min: 1 })),
   baseline_license: req(str),
+  patron_funding: PATRON_FUNDING,
 };
 
 const QUESTION: Record<string, FieldSpec> = {
@@ -412,6 +428,7 @@ const COVERAGE: Record<string, FieldSpec> = {
   findings: opt(array(ids("FND"))),
   links: opt(array(LINK)),
   license: opt(literal("MIT")),
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -681,6 +698,36 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     const idMatch = /^DOS-(IMN-\d{6,})$/.exec(String(d.id ?? ""));
     if (idMatch && typeof d.focus_entry === "string" && d.focus_entry !== idMatch[1]) {
       out.push(err(path, "dossier.focus-entry", `focus_entry ${d.focus_entry} must match ${idMatch[1]} named in ${String(d.id)}`));
+    }
+  }
+  const pf = d.patron_funding;
+  if (pf !== undefined && (kind === "review" || kind === "decision")) {
+    out.push(err(path, "patron_funding.disallowed-kind", `patron_funding: is not allowed on ${kind} records (ADR 5101 anti-quorum rule)`));
+  }
+  if (pf && typeof pf === "object" && !Array.isArray(pf)) {
+    const patrons = (pf as Record<string, unknown>).patrons;
+    if (Array.isArray(patrons) && patrons.length > 0) {
+      const seen = new Set<string>();
+      let sum = 0;
+      let allInt = true;
+      for (const entry of patrons) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          allInt = false;
+          continue;
+        }
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.patron_id === "string") {
+          if (seen.has(rec.patron_id)) {
+            out.push(err(path, "patron_funding.duplicate-patron", `patron_funding.patrons: duplicate patron_id ${rec.patron_id}`));
+          }
+          seen.add(rec.patron_id);
+        }
+        if (typeof rec.share_bps === "number" && Number.isInteger(rec.share_bps)) sum += rec.share_bps;
+        else allInt = false;
+      }
+      if (allInt && sum !== 10000) {
+        out.push(err(path, "patron_funding.shares-sum", `patron_funding.patrons: share_bps must sum to 10000 (got ${sum})`));
+      }
     }
   }
   return out;

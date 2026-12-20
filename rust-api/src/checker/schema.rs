@@ -353,6 +353,19 @@ fn misalignment_origin() -> Field {
     ])))
 }
 
+/// Optional Patron-funded compute attribution (ADR 5101). Excluded from contributor centipoints and weekly BTC prizes; never allowed on review or decision records.
+fn patron_funding() -> Field {
+    let entry = V::Closed(spec(vec![
+        req("patron_id", pattern(r"^PAT-\d{6,}$", "a PAT-NNNNNN patron ID")),
+        req("share_bps", V::Int(1, 10000)),
+        opt("handle", V::MaxLen(64)),
+    ]));
+    opt("patron_funding", V::Closed(spec(vec![
+        req("provider", pattern(r"^[a-z0-9][a-z0-9-]{1,31}$", "a lowercase provider slug such as numes or maple")),
+        req("patrons", V::Array(Box::new(entry), 1, 32)),
+    ])))
+}
+
 fn web_inputs(max: usize) -> V {
     V::Array(Box::new(V::Closed(spec(vec![
         req("id", target_id()), req("sha256", hash("a 64-hex SHA-256 digest")), req("state", V::Line), opt("severity", V::OneOf(&SEVERITIES)),
@@ -385,7 +398,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("upstream_status", pattern(format!(r"^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\d+|EXT)-{PIN_KEY})$"), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
             opt("author_response", V::Str),
             // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
-            opt("review_round", V::Int(1, 2)), misalignment_origin(), follow_ups(),
+            opt("review_round", V::Int(1, 2)), misalignment_origin(), patron_funding(), follow_ups(),
         ])),
         ("review", extend(common("review", ids("REV"), false, unchecked_pin()), vec![
             req("authors", V::Array(Box::new(int(1)), 1, 1)), req("subject", target_id()), req("subject_blob_sha", hex()), req("review_round", int(1)), opt("task", ids("TASK")), req("lease", ids("LSE")),
@@ -421,11 +434,11 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("from_follow_ups", array(pattern(r"^LEAD-auto-[A-Z]+-[A-Za-z0-9-]+-\d+$", "a LEAD-auto-<record>-<n> ID"), 1)), req("targets", array(target_id(), 1)),
             req("suggested_kind", V::OneOf(TASK_KINDS)), req("proposed_by", V::Str), req("asker_credit", array(int(1), 0)),
             req("state", V::OneOf(&["proposed", "open", "investigating", "produced-findings", "null-result", "dropped"])), opt("resulting_tasks", array(ids("TASK"), 0)),
-            opt("resulting_findings", array(ids("FND"), 0)),
+            opt("resulting_findings", array(ids("FND"), 0)), patron_funding(),
         ])),
         ("graveyard", extend(common("graveyard", ids("GRV"), false, unchecked_pin()), vec![
             req("kind", V::OneOf(GRAVEYARD_KINDS)), req("subject", target_id()), req("reason_code", V::OneOf(GRAVEYARD_REASONS)), req("what_was_tried", V::Str), req("where_it_broke", V::Str),
-            opt("reusable_parts", V::Str), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), follow_ups(),
+            opt("reusable_parts", V::Str), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), patron_funding(), follow_ups(),
         ])),
         ("baseline-pin", spec(vec![
             req("id", pattern(format!(r"^PIN-(R\d+|EXT)-({PIN_KEY})$"), "PIN-R<n>-<key> or PIN-EXT-<key>")), req("type", literal("baseline-pin")), req("title", V::Line), req("summary", V::MaxLen(300)),
@@ -460,19 +473,19 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
         ("proof", extend(common("proof", ids("PRF"), true, unchecked_pin()), vec![
             req("baseline", baseline()), req("system", V::OneOf(&["lean", "rocq"])), opt("toolchain", V::Str), req("statement_ref", V::Str), opt("kernel_type_hash", hash("a 64-hex hash")),
             req("model_scope", V::OneOf(&["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
-            req("origin", from_pin("original", "upstream", "original or upstream:<PIN>")), req("assumptions", array(V::Str, 0)),
+            req("origin", from_pin("original", "upstream", "original or upstream:<PIN>")), req("assumptions", array(V::Str, 0)), patron_funding(),
         ])),
         ("test-vector-set", extend(common("test-vector-set", ids("TVS"), false, unchecked_pin()), vec![
-            req("origin", from_pin("project", "external-pinned", "project or external-pinned:<PIN>")), req("format", V::Str), req("generator", V::Str), req("count", int(0)), opt("data", V::Str),
+            req("origin", from_pin("project", "external-pinned", "project or external-pinned:<PIN>")), req("format", V::Str), req("generator", V::Str), req("count", int(0)), opt("data", V::Str), patron_funding(),
         ])),
         ("adapter", extend(common("adapter", ids("ADP"), false, unchecked_pin()), vec![
-            req("implementation", pattern("^[A-Z]+-[a-z0-9-]+$", "an IMP- ID")), req("commit", hex()), req("build_recipe", V::Str), req("operations", array(V::Str, 1)), req("baseline_license", V::Str),
+            req("implementation", pattern("^[A-Z]+-[a-z0-9-]+$", "an IMP- ID")), req("commit", hex()), req("build_recipe", V::Str), req("operations", array(V::Str, 1)), req("baseline_license", V::Str), patron_funding(),
         ])),
         // Coverage notes are spec-silent beyond their path; ADR-1001 records this minimal schema.
         ("coverage", spec(vec![
             req("id", pattern(r"^COV-(?:LSE-)?\d{6,}$", "COV-<lease>")), opt("type", literal("coverage")), opt("title", V::Line), opt("summary", V::MaxLen(300)), req("task", ids("TASK")), req("lease", ids("LSE")),
             req("targets", array(target_id(), 1)), req("authors", author_ids()), opt("agent", agent()), req("created", V::Date), opt("updated", V::Date), opt("baseline", baseline()),
-            opt("pins", array(loose_pin(), 0)), opt("findings", array(ids("FND"), 0)), opt("links", array(link(), 0)), opt("license", literal("MIT")), follow_ups(),
+            opt("pins", array(loose_pin(), 0)), opt("findings", array(ids("FND"), 0)), opt("links", array(link(), 0)), opt("license", literal("MIT")), patron_funding(), follow_ups(),
         ])),
         ("web-digest", web("web-digest", pattern(r"^DIG-(?:\d{6,}|[a-z0-9][a-z0-9-]*)$", "DIG-<6+ digits or slug>"), 12, None, 100)),
         ("web-topic", web("web-topic", pattern("^TOP-[a-z0-9][a-z0-9-]*$", "TOP-<slug>"), 16, Some(web_inputs(100)), 500)),
@@ -704,6 +717,36 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
         }
         _ => {}
     }
+    if d.contains_key("patron_funding") && matches!(kind, "review" | "decision") {
+        error("patron_funding.disallowed-kind", format!("patron_funding: is not allowed on {kind} records (ADR 5101 anti-quorum rule)"));
+    }
+    if let Some(Value::Object(pf)) = d.get("patron_funding")
+        && let Some(Value::Array(patrons)) = pf.get("patrons")
+        && !patrons.is_empty()
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut sum: i64 = 0;
+        let mut all_int = true;
+        for entry in patrons {
+            let Some(rec) = entry.as_object() else {
+                all_int = false;
+                continue;
+            };
+            if let Some(pid) = rec.get("patron_id").and_then(Value::as_str)
+                && !seen.insert(pid)
+            {
+                error("patron_funding.duplicate-patron", format!("patron_funding.patrons: duplicate patron_id {pid}"));
+            }
+            if let Some(bps) = rec.get("share_bps").and_then(Value::as_i64) {
+                sum += bps;
+            } else {
+                all_int = false;
+            }
+        }
+        if all_int && sum != 10_000 {
+            error("patron_funding.shares-sum", format!("patron_funding.patrons: share_bps must sum to 10000 (got {sum})"));
+        }
+    }
     out.extend(deferred);
 }
 
@@ -911,5 +954,43 @@ mod tests {
         let mut too_many = graveyard_data();
         too_many["evidence_receipts"] = json!(vec![receipt("source", "supports"); 9]);
         assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &too_many)), [("schema.max-items", "error")]);
+    }
+
+    #[test]
+    fn validates_patron_funding_on_constructive_records_and_blocks_reviews() {
+        let mut valid = graveyard_data();
+        valid["patron_funding"] = json!({
+            "provider": "numes",
+            "patrons": [
+                { "patron_id": "PAT-000001", "share_bps": 6000, "handle": "alice" },
+                { "patron_id": "PAT-000002", "share_bps": 4000 }
+            ]
+        });
+        assert!(issues("graveyard", GRAVEYARD_PATH, &valid).is_empty());
+
+        let mut bad_sum = graveyard_data();
+        bad_sum["patron_funding"] = json!({
+            "provider": "maple",
+            "patrons": [{ "patron_id": "PAT-000001", "share_bps": 9000 }]
+        });
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &bad_sum)), [("patron_funding.shares-sum", "error")]);
+
+        let mut dup = graveyard_data();
+        dup["patron_funding"] = json!({
+            "provider": "numes",
+            "patrons": [
+                { "patron_id": "PAT-000001", "share_bps": 5000 },
+                { "patron_id": "PAT-000001", "share_bps": 5000 }
+            ]
+        });
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &dup)), [("patron_funding.duplicate-patron", "error")]);
+
+        let review_with_patron = review_with(|o| {
+            o.insert("patron_funding".into(), json!({
+                "provider": "numes",
+                "patrons": [{ "patron_id": "PAT-000001", "share_bps": 10000 }]
+            }));
+        });
+        assert!(issues("review", REVIEW_PATH, &review_with_patron).iter().any(|i| i.rule == "patron_funding.disallowed-kind" && i.level.text() == "error"));
     }
 }
