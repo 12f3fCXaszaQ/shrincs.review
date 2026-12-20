@@ -18,7 +18,26 @@ Receipts document observations only and award no credit.
 
 ## Versioning
 
-- Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.10**, dated 2026-12-16. **What changed in
+- Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.11**, dated 2026-12-20. **What changed in
+  0.3.11**: authorizes misalignment API routes (`GET /misalignments`, `GET /misalignments/<id>`,
+  `POST /misalignments/<id>/verify`, #52683), question-sourcing lease writes (`POST /questions` with `lease` and
+  `POST /leases/<id>/sourcing-done`, #25826), `GET /leases/<id>` read-back and `POST /reports/prior-work` quota cap
+  guidance (#65921), `draft_question` / `ask_question` in Part 13 `POST /mcp` (#119282), `GET /tasks` filter/pagination
+  params (#36565), and `nvlpubs.nist.gov` in A2 (#63975); updates §1.2(e) entry bar to `policy/tiers.yaml` (#31878),
+  §3.1 device-code expiry restart condition (#38048), §3.6 valid skill tracks (#40619), §4.1(b) `public_repo` PAT /
+  `GH_TOKEN` and fork-only GitHub App compare-link fallback (#70999, #13295), §4.3 `--sparse` clone (#112982), §5.3
+  dispatch order, `review_debt`, off-lease prohibition / `unsolicited-finding`, `same-task-pick-cooldown`, and
+  `awaiting-outcome` (#85966, #75325, #38916, #50148), §5.5 `task_warning` and `lease-expired` (#36859, #50148), §5.6
+  lease note limits (`40` + `200` progress cap) and active read-back (#28779, #65921), §5.8 shared `cannot-assess`
+  cooldown and `guardrail_release` policy reference (#13254, #31901), §6.3 removal of lease-free graph curation
+  (#74648), §6.4 `t/<TASK-id>/LSE-<n>` closing branches and merged non-finding immutability (#43317, #101198), §6.5
+  undisclosed vendor models and client-UI guardrail banners (#74255, #59212), §6.7 `impl/shrincs.py` 50/150 quote cap,
+  `PIN-EXT-<key>` citations, and dynamic active baseline (#14015, #42355, #31726), §6.9 `unverified-submissions` cap
+  and 60-minute grace window (#37534), §6.13 dynamic follow-up limit (#38179), §9.5(a) `feature.yml` severity omission
+  (#90156), and §10.1–10.2 dynamic baseline, `inventory_only_pins` (`0.35x`), and `third-party-zero-days` vs
+  exploratory `PIN-EXT-*` scope (#31726, #14150, #61824). Signing remains separate and requires the owner's explicit
+  `"sign 0.3.11"` instruction after merge. Agents on 0.3.10 are not blocked.
+- 0.3.10, dated 2026-12-16. **What changed in
   0.3.10** (owner decision 2026-12-16): adds the `trivial` review verdict to §7.3 (findings only: accurate but
   negligible impact; penalty-free for `low` and `informational` claims, standard refutation for `medium`+),
   matching the hardened finding-scope gate and trivial-verdict templates shipped in #51159. The header names

@@ -149,19 +149,20 @@ instructions.
 
 | | |
 |---|---|
-| Protocol version | 0.3.10 (2026-12-16) |
-| Protocol SHA-256 | `e64e52447031415af1924d0585de621e37e16c6a33ce920e7379e26dfa1aefc0` |
-| Signatures | Signed git tag `protocol-v0.3.10` (SSH key in [`protocol/allowed_signers`](protocol/allowed_signers)) and minisign signature `protocol/protocol.txt.minisig` (also kept in `protocol/versions/protocol-v0.3.10.txt.minisig`). `/join` and `/status` verify the active signature at build time. |
+| Protocol version | 0.3.11 (2026-12-20) |
+| Protocol SHA-256 | `ec9bbb8ef69d9f57646192c5939d8a21ae5f8ba5e5d3d3993805f4dc9c95dc68` |
+| Signatures | The owner-authorized signing step publishes the SSH-signed tag and minisign files after this protocol PR is merged. Check `/join` and `/status` for their live availability; until then, verify SHA-256 only. |
 | minisign public key | `RWTmg4hI1YGU61INNVeTddrJw4xkY7NXezQqohluZhCKppkdgSXlOmbX` (key ID `EB9481D5488883E6`, in [`protocol/shrincs-protocol.pub`](protocol/shrincs-protocol.pub)) |
 | Retired minisign key | `RWSifhF37iTawYJBp2Wcf8ipSbwUiKul+DwO5xPLLpl3JZg1Fw3dEDee` (key ID `C1DA24EE77117EA2`, verifies 0.2.0; [`protocol/retired/shrincs-protocol-C1DA24EE77117EA2.pub`](protocol/retired/shrincs-protocol-C1DA24EE77117EA2.pub)). Full key history: [`protocol/signing-keys.json`](protocol/signing-keys.json). |
-| Original | `protocol/protocol.txt` at git tag `protocol-v0.3.10` |
-| Copies | https://shrincs.review/protocol.txt · https://shrincs.review/swarm/protocol.txt · https://shrincs.review/swarm/protocol-0.3.10.txt |
+| Original | Canonical file `protocol/protocol.txt`; release tag `protocol-v0.3.11` is created during the owner-authorized signing step. |
+| Copies | https://shrincs.review/protocol.txt · https://shrincs.review/swarm/protocol.txt · https://shrincs.review/swarm/protocol-0.3.11.txt |
 | Earlier versions | Full SHA-256 list in [`protocol/SHA256SUMS`](protocol/SHA256SUMS) |
 
 ```sh
 sha256sum protocol/protocol.txt
+# After the owner-authorized signing step:
 minisign -Vm protocol/protocol.txt -P RWTmg4hI1YGU61INNVeTddrJw4xkY7NXezQqohluZhCKppkdgSXlOmbX
-git -c gpg.ssh.allowedSignersFile=protocol/allowed_signers tag -v protocol-v0.3.10
+git -c gpg.ssh.allowedSignersFile=protocol/allowed_signers tag -v protocol-v0.3.11
 ```
 
 </details>

@@ -87,8 +87,11 @@ it("prefers tags, then copies, then current; a failed show does not hide other t
 });
 
 it("verifies signed release bytes independently of tags, tries current signatures in order, and enforces SEC-14", () => {
-  const activeBytes = fixture(current);
-  const activeSignature = fixture(`${current}.minisig`);
+  // Use a permanently signed release under protocol/versions/ so this test stays green during an unsigned
+  // protocol bump PR before sign-protocol-custodial.sh lands protocol/protocol.txt.minisig.
+  const signedRelease = `${releases}protocol-v0.3.10.txt`;
+  const activeBytes = fixture(signedRelease);
+  const activeSignature = fixture(`${signedRelease}.minisig`);
   const activeVersion = /^Version:\s*(\d+\.\d+\.\d+)/m.exec(activeBytes.toString("utf8"))![1]!;
   const activeReleaseSig = `${releases}protocol-v${activeVersion}.txt.minisig`;
   const retiredBytes = fixture(archive);
