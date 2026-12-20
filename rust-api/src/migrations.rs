@@ -383,4 +383,7 @@ pub const MIGRATIONS: &[&str] = &[
   // v28: why a reversal stopped an earlier entry standing (outcome transition, review round, deciding reviews or decision).
   // Null on legacy rows and on non-reversals; only `settle_ledger` and `reverse_ledger` record it.
   r#"ALTER TABLE ledger ADD COLUMN reversal_reason TEXT;"#,
+  // v29: track the latest observed head commit SHA on `prs` so stale out-of-order `pr.checks` failures
+  // for an older commit cannot re-flag an open PR whose newer head already passed (#88279).
+  r#"ALTER TABLE prs ADD COLUMN head_sha TEXT;"#,
 ];

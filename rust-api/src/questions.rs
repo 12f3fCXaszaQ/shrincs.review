@@ -641,7 +641,8 @@ pub fn how_to_ask(ctx: &Ctx) -> Res<Value> {
         "who": format!("any signed-in person. T1 or above, maintainers and implementers: the task opens at once. {tiers}: the question waits in the review queue (GET /api/v1/questions/queue) until a maintainer approves it"),
         "body": {
             "title": format!("required, one line, at most {TITLE_MAX} characters"), "question": format!("required, at most {QUESTION_MAX} characters"),
-            "why": format!("optional, at most {WHY_MAX} characters"), "targets": "optional list of record IDs",
+            "why": format!("optional, at most {WHY_MAX} characters"),
+            "targets": format!("optional list of up to {TARGETS_MAX} record IDs; under a question-sourcing lease, required and must include the lease's area target ID"),
             "lease": "only under a question-sourcing lease (ADR 0040): your lease ID; the question then counts toward that batch, not toward your daily limit",
         },
         "limits": {

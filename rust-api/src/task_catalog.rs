@@ -2,8 +2,8 @@
 //! queries they share. The rest is in tasks.rs.
 use crate::{
     context::Ctx, controls::{PausedScopes, is_paused, paused_scopes}, db::{Args, FromRow, number}, snapshot_build::Rows, graveyard_mission::is_misalignment_task, guardrail::{GuardrailPolicy, guardrail_policy, held_by_releases, is_guardrail_held}, implementers::{ask_target_pins, is_focus_lab_task}, js,
-    tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, TaskRow, answered_in_catalog, live_state, single_answer_kinds, task_display_title, unique_pin_ids, withheld},
-    util::{Object, Res, parse_json, parse_json_or, strings}, window::task_window,
+    tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, TaskRow, answered_in_catalog, live_state, question_pick_embargo, single_answer_kinds, task_display_title, unique_pin_ids, withheld},
+    util::{MIN, Ms, Object, Res, parse_json, parse_json_or, strings}, window::task_window,
 };
 use rusqlite::{params, types::{FromSql, FromSqlError, FromSqlResult, ValueRef}};
 use serde_json::{Value, json};
@@ -187,7 +187,10 @@ fn catalog_state(ctx: &Ctx, t: &CatalogRow, window: bool, paused: Option<&Paused
             return Ok("paused".to_owned());
         }
     }
-    if window && t.backlog == 1 && t.base_state == "open" { Ok("backlog".to_owned()) } else { live_state(ctx, &t.id, &t.base_state, t.slots, Some(counts), merged) }
+    // Issue #105377: evaluate live slot state before short-circuiting to `backlog` so a backlogged task that
+    // has been claimed, fulfilled, or merged reports `full`/`awaiting-outcome`/`done` rather than `backlog`.
+    let state = live_state(ctx, &t.id, &t.base_state, t.slots, Some(counts), merged)?;
+    if window && t.backlog == 1 && state == "open" { Ok("backlog".to_owned()) } else { Ok(state) }
 }
 
 /// `taskOccupancy`: the state, and the fields that follow it.
@@ -273,6 +276,8 @@ struct Preload {
     occupancy: Option<Arc<AllOccupancy>>,
     strict: Option<Strict>,
     guardrail_held: Option<HashSet<String>>,
+    /// Direct ASK questions still inside their `/leases/next`-only queue window (#105377).
+    question_embargoed: Option<HashSet<String>>,
 }
 
 /// `publicTaskWithheld`: why a task in this state is kept back.
@@ -285,6 +290,13 @@ fn public_withheld(ctx: &Ctx, t: &TaskRow, state: &str, pre: &Preload) -> Res<Op
     };
     if why.is_some() {
         return Ok(why);
+    }
+    let embargoed = match &pre.question_embargoed {
+        Some(set) => set.contains(&t.id),
+        None => question_pick_embargo(ctx, t, ctx.now())?.is_some(),
+    };
+    if embargoed {
+        return Ok(Some("question-queue-window"));
     }
     Ok(match &pre.guardrail_held { Some(held) => held.contains(&t.id), None => is_guardrail_held(ctx, &t.id)? }.then_some("guardrail-held"))
 }
@@ -382,9 +394,11 @@ fn read_strict_tasks(ctx: &Ctx) -> Res<Vec<(String, String)>> {
     UNION ALL
     SELECT 'reserved' AS tag, task FROM lease_reservations WHERE state = 'pending' AND expires_at > ?1
     UNION ALL
-    SELECT CASE WHEN COALESCE(p.state, 'open') = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task
+    SELECT CASE WHEN p.state = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task
       FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
-      WHERE (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open', 'merged')
+      WHERE (s.closing = 1 OR s.finding_id IS NOT NULL)
+        AND (p.state IN ('open', 'merged')
+             OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))
     UNION ALL
     SELECT CASE WHEN p.state = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task
       FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')"), [&now])
@@ -406,12 +420,32 @@ fn backlog_filter(window: bool, include_backlog: bool) -> &'static str {
     if !include_backlog && window { "WHERE NOT (base_state = 'open' AND backlog = 1)" } else { "" }
 }
 
+fn read_question_embargoed(ctx: &Ctx, tasks: &[CatalogRow]) -> Res<HashSet<String>> {
+    let mut held = HashSet::new();
+    let delay = ctx.policy.number(&["dispatch", "question_pick_delay_minutes"], 0.0);
+    if delay.is_nan() || delay <= 0.0 {
+        return Ok(held);
+    }
+    let now: Ms = ctx.now();
+    for t in tasks {
+        if t.task.synthetic == 1
+            && t.task.subject.as_deref().is_some_and(|s| s.ends_with("#question"))
+            && js::parse_date(&t.task.available_at).is_some_and(|at| (now as f64) < at as f64 + delay * MIN as f64)
+            && question_pick_embargo(ctx, &t.task, now)?.is_some()
+        {
+            held.insert(t.task.id.clone());
+        }
+    }
+    Ok(held)
+}
+
 /// What every row of a list needs, read once.
 fn list_preload(ctx: &Ctx, window: bool, tasks: &[CatalogRow]) -> Res<Preload> {
     let kinds = single_answer_kinds(ctx);
     Ok(Preload {
         window, paused: Some(paused_scopes(ctx)?), occupancy: Some(read_all_occupancy(ctx)?), strict: Some(read_strict(ctx, kinds)?),
         guardrail_held: Some(read_guardrail_held(ctx, &guardrail_policy(ctx), tasks)?),
+        question_embargoed: Some(read_question_embargoed(ctx, tasks)?),
     })
 }
 
@@ -482,12 +516,10 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
                 }
             }
             "full" | "awaiting-outcome" | "done" => {
+                // Issue #105377: include `backlog = 1` open rows because `catalog_state` evaluates `live_state`
+                // before falling back to `backlog`.
                 let p = args.put(w.clone());
-                if window {
-                    clauses.push(format!("((base_state = 'open' AND backlog = 0) OR base_state = {p})"));
-                } else {
-                    clauses.push(format!("base_state IN ('open', {p})"));
-                }
+                clauses.push(format!("base_state IN ('open', {p})"));
             }
             _ => {
                 clauses.push(format!("base_state = {}", args.put(w.clone())));

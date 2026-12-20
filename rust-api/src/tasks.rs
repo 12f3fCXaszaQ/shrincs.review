@@ -11,7 +11,7 @@ use crate::{
     },
     context::Ctx, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope, question_text_key},
     graveyard_mission::{enroll_graveyard_mission, is_misalignment_task, settle_misalignment_repo_deliverables},
-    implementers::{FOCUS_SUFFIX, is_focus_lab_task, is_focus_symposium_subject, maybe_spawn_focus_synthesis}, js, latch::OneMaker, linked_accounts::{linked_account_not_counted, linked_accounts}, links,
+    implementers::{FOCUS_SUFFIX, SECOND_LOOK_SUFFIX, is_focus_lab_task, is_focus_symposium_subject, maybe_spawn_focus_synthesis}, js, latch::OneMaker, linked_accounts::{linked_account_not_counted, linked_accounts}, links,
     people::{is_badge, is_conflicted, is_implementer_id, person_row, refresh_all_tiers}, settle::settle_ledger,
     util::{Category, Error, MIN, Ms, Object, Res, fail, format_id, iso, numbers, parse_id_number, parse_json, parse_json_or, strings},
     window::{Windowable, place_new_task, task_window, windowed, with_placement},
@@ -846,9 +846,14 @@ pub fn has_pending_answer(ctx: &Ctx, id: &str, kind: &str) -> Res<bool> {
 }
 
 fn has_open_answer(ctx: &Ctx, task: &str) -> Res<bool> {
+    // Issue #75056: an orphan submission (`p.pr IS NULL`) only holds a task in review while its lease is still
+    // active, fulfilled, or released-as-submitted; released (`no-progress`/`invalid-submission`/etc.), revoked, or
+    // expired leases with no verified open PR never trap the task as `answer-in-review`.
     Ok(ctx.db.exists(
         "SELECT 1 AS n FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
-         WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open' LIMIT 1", [task],
+         WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL)
+           AND (p.state = 'open' OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))
+         LIMIT 1", [task],
     )? || ctx.db.exists("SELECT 1 AS n FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ? AND p.state = 'open' LIMIT 1", [task])?)
 }
 
@@ -893,7 +898,9 @@ pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
          FROM submissions s NOT INDEXED
          JOIN leases l ON l.id = s.lease
          LEFT JOIN prs p ON p.pr = s.pr
-         WHERE (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open', 'merged')", [],
+         WHERE (s.closing = 1 OR s.finding_id IS NOT NULL)
+           AND (p.state IN ('open', 'merged')
+                OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))", [],
     )?;
     let linked = ctx.db.all::<(String, String)>("SELECT DISTINCT l.task, p.state FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')", [])?;
     for (task, state) in submitted.into_iter().chain(linked) {
@@ -1519,6 +1526,7 @@ fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &
 /// Reasons of `task.state` audit entries. A rebuild replays them.
 pub const SUBJECT_DECIDED: &str = "subject-decided";
 pub const SUBJECT_UNDECIDED: &str = "subject-undecided";
+pub const SUBJECT_REMOVED: &str = "subject-removed";
 pub const ROUND_SUPERSEDED: &str = "round-superseded";
 pub const FOLLOW_UP_REMOVED: &str = "follow-up-promoted-or-removed";
 pub const FOLLOW_UP_RESTORED: &str = "follow-up-restored";
@@ -2418,12 +2426,16 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
     let mut synth_cache: FxHashMap<(String, String, i64), ExistingTask> = FxHashMap::default();
     let mut open_synth_subjects: FxHashSet<String> = FxHashSet::default();
     let mut done_review_subjects: FxHashSet<String> = FxHashSet::default();
+    let mut open_review_rows: Vec<(String, String, String)> = vec![];
     for row in ctx.db.all::<PreloadedSynthRow>(
         "SELECT id, kind, subject, subject_round, slots, badge_slots, priority, base_state, subject_authors, baseline, pins
          FROM tasks WHERE synthetic = 1 AND subject IS NOT NULL", [],
     )? {
         if row.base_state == "open" {
             open_synth_subjects.insert(row.subject.clone());
+            if matches!(row.kind.as_str(), "finding-review" | "object-review" | "statement-check") {
+                open_review_rows.push((row.id.clone(), row.kind.clone(), row.subject.clone()));
+            }
         }
         if row.base_state == "done" && matches!(row.kind.as_str(), "object-review" | "statement-check") {
             done_review_subjects.insert(row.subject.clone());
@@ -2576,6 +2588,28 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
             kind: "object-review".into(), subject: id.into(), title: format!("Object review of {id}"), slots: required + spare, min_tier: "T1".into(), track: "general".into(),
             authors: g.authors(), targets: vec![id.into()], baseline: baseline(g), pins: Some(pin_ids_of(g)), ..Default::default()
         })?;
+    }
+    // Issue #111654: retire any open synthetic review task whose subject record is no longer present in `repo`
+    // (e.g. a deleted finding, node, or graveyard record) so it stops being claimable and signals active leases to stop.
+    if !open_review_rows.is_empty() {
+        let finding_ids: FxHashSet<&str> = repo.findings.iter().map(|b| b.finding.id()).collect();
+        let object_ids: FxHashSet<&str> = repo.nodes.iter().filter_map(|n| n.str("id")).chain(repo.graveyard.iter().map(|g| g.id())).collect();
+        open_review_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, kind, subject) in open_review_rows {
+            let missing = if kind == "finding-review" {
+                let base = subject
+                    .strip_suffix(ESCALATION_SUFFIX)
+                    .or_else(|| subject.strip_suffix(SECOND_LOOK_SUFFIX))
+                    .unwrap_or(subject.as_str());
+                !base.contains('#') && !finding_ids.contains(base)
+            } else {
+                // Suffixed subjects (e.g. `#second-look`, `#question`, `#focus`) are not plain node/graveyard review tasks.
+                !subject.contains('#') && !object_ids.contains(subject.as_str())
+            };
+            if missing {
+                by.state(ctx, &id, "open", "retired", SUBJECT_REMOVED, json!({ "subject": subject }))?;
+            }
+        }
     }
     let f = synthesize_follow_ups(ctx, repo, by)?;
     Ok(n + f)

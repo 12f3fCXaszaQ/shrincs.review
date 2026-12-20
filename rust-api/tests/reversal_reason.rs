@@ -254,13 +254,13 @@ fn v28_migration_is_idempotent_and_legacy_rows_keep_a_null_reason() {
         [],
     )
     .unwrap();
-    // Put the database back to schema v27 without the new column, as an existing deployment has it.
-    db.batch("ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
+    // Put the database back to schema v27 without the new columns, as an existing deployment has it.
+    db.batch("ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
     assert!(!db.all::<String>("SELECT name FROM pragma_table_info('ledger')", []).unwrap().iter().any(|c| c == "reversal_reason"));
 
     migrate(&db).unwrap();
-    migrate(&db).unwrap(); // already at v28: no-op
-    assert_eq!(db.count("SELECT version FROM schema_version", []).unwrap(), 28);
+    migrate(&db).unwrap(); // already at latest: no-op
+    assert_eq!(db.count("SELECT version FROM schema_version", []).unwrap(), shrincs_api::migrations::MIGRATIONS.len() as i64);
     assert!(db.all::<String>("SELECT name FROM pragma_table_info('ledger')", []).unwrap().iter().any(|c| c == "reversal_reason"));
     let legacy: (String, Option<String>) = db.get("SELECT event, reversal_reason FROM ledger WHERE seq = 1", []).unwrap().unwrap();
     assert_eq!(legacy, ("reversal".into(), None));
@@ -302,7 +302,7 @@ fn legacy_reported_reversal_derives_the_outcome_change_after_migration() {
             [],
         )
         .unwrap();
-        db.batch("ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
+        db.batch("ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
         migrate(&db).unwrap();
     }
     let mut ctx = env.app.ctx(Db::hold(&shared));

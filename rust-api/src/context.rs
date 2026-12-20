@@ -239,6 +239,7 @@ pub struct App {
 struct WriteOverload {
     since: Ms,
     until: Ms,
+    refusals: u64,
 }
 
 impl App {
@@ -250,13 +251,20 @@ impl App {
         }
     }
 
-    pub(crate) fn record_write_refusal(&self) {
+    pub(crate) fn record_write_refusal(&self) -> u64 {
         let mut overload = self.write_overload.lock();
         let now = self.host.now();
         let until = now + 2 * crate::app::CACHE_MS;
         match overload.as_mut() {
-            Some(active) if (active.since..active.until).contains(&now) => active.until = until,
-            _ => *overload = Some(WriteOverload { since: now, until }),
+            Some(active) if (active.since..active.until).contains(&now) => {
+                active.until = until;
+                active.refusals = active.refusals.saturating_add(1);
+                active.refusals
+            }
+            _ => {
+                *overload = Some(WriteOverload { since: now, until, refusals: 1 });
+                1
+            }
         }
     }
 

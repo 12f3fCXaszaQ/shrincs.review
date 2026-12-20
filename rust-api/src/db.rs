@@ -42,6 +42,27 @@ impl Db {
         *db.turn.borrow_mut() = Some((turns.clone(), Some(turn)));
         db
     }
+    /// The writer, for a request that has its turn, bounded by `deadline`. Returns `None` if the writer lock
+    /// is still held past `deadline` (dropping `turn` immediately so waiting requests are not blocked and
+    /// preventing late phantom-lease writes after the caller/CDN disconnected, #118161).
+    pub fn try_hold_in_turn(source: &Shared, turns: &Arc<Turns>, turn: Turn, deadline: std::time::Instant) -> Option<Db> {
+        let guard = source.try_lock_arc_until(deadline)?;
+        Some(Db {
+            source: source.clone(), held: RefCell::new(Some(guard)), turn: RefCell::new(Some((turns.clone(), Some(turn)))),
+            depth: Cell::new(0), reader: false, suppressed: Cell::new(false), write_wanted: Cell::new(false), later: RefCell::default(),
+        })
+    }
+    /// Briefly drop and re-acquire the writer mutex outside a transaction so waiting HTTP write requests can
+    /// interleave between phases of a background job (#118161).
+    pub fn yield_lock(&self) {
+        if self.depth.get() > 0 || self.reader {
+            return;
+        }
+        let guard = self.held.borrow_mut().take();
+        drop(guard);
+        std::thread::yield_now();
+        *self.held.borrow_mut() = Some(self.source.lock_arc());
+    }
     /// Whether this request has to be answered on the writer: it runs on a reader and tried to write.
     pub fn write_wanted(&self) -> bool {
         self.write_wanted.get()

@@ -314,9 +314,9 @@ fn issue_59046_correcting_finding_submission_reopens_multi_pr_lease_with_guards(
     assert_eq!(first["state"], "fulfilled");
     assert!(lease_row(&ctx, &lease_id).unwrap().unwrap().ended_at.is_some());
 
-    // 2. Correct the same PR with finding_id -> closing=false, lease safely reopens to active.
+    // 2. Correct the same PR with explicit closing=false + finding_id -> lease safely reopens to active (#59046, #111132).
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let corrected = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59034, "finding_id": fnd_id })), "sub-2").unwrap();
+    let corrected = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59034, "finding_id": fnd_id, "closing": false })), "sub-2").unwrap();
     assert_eq!(corrected["closing"], false, "{corrected}");
     assert_eq!(corrected["state"], "active", "{corrected}");
     assert_eq!(corrected["release_required"], true, "{corrected}");
@@ -342,7 +342,7 @@ fn issue_59046_correcting_finding_submission_reopens_multi_pr_lease_with_guards(
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
     link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59036, "closing": true })), "sub-4").unwrap();
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let still_fulfilled = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id })), "sub-5").unwrap();
+    let still_fulfilled = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id, "closing": false })), "sub-5").unwrap();
     assert_eq!(still_fulfilled["closing"], false);
     assert_eq!(still_fulfilled["state"], "fulfilled", "{still_fulfilled}");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "fulfilled");
@@ -354,7 +354,7 @@ fn issue_59046_correcting_finding_submission_reopens_multi_pr_lease_with_guards(
     let past_deadline = js::parse_date(&reopened.hard_deadline).unwrap() + 10 * MIN;
     env.clock.store(past_deadline, Ordering::SeqCst);
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let expired_no_reopen = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id })), "sub-6").unwrap();
+    let expired_no_reopen = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id, "closing": false })), "sub-6").unwrap();
     assert_eq!(expired_no_reopen["closing"], false);
     assert_eq!(expired_no_reopen["state"], "fulfilled");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "fulfilled");
@@ -375,7 +375,7 @@ fn issue_59046_correcting_finding_submission_reopens_multi_pr_lease_with_guards(
             .unwrap();
     }
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let no_room = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id })), "sub-7").unwrap();
+    let no_room = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59035, "finding_id": fnd_id, "closing": false })), "sub-7").unwrap();
     assert_eq!(no_room["closing"], false);
     assert_eq!(no_room["state"], "fulfilled");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "fulfilled");
@@ -443,7 +443,7 @@ fn issue_59046_reopen_respects_picked_lease_cap_and_pending_reservations() {
     }
     assert!(has_active_lease_room(&ctx, holder).unwrap(), "holder still has total lease room");
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let blocked_by_picked = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id })), "sub-reopen-1").unwrap();
+    let blocked_by_picked = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id, "closing": false })), "sub-reopen-1").unwrap();
     assert_eq!(blocked_by_picked["closing"], false);
     assert_eq!(blocked_by_picked["state"], "fulfilled");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "fulfilled");
@@ -460,7 +460,7 @@ fn issue_59046_reopen_respects_picked_lease_cap_and_pending_reservations() {
         .unwrap();
     ctx.db.run("UPDATE submissions SET closing = 1, finding_id = NULL WHERE lease = ? AND pr = 59101", [&lease_id]).unwrap();
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let blocked_by_pending = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id })), "sub-reopen-2").unwrap();
+    let blocked_by_pending = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id, "closing": false })), "sub-reopen-2").unwrap();
     assert_eq!(blocked_by_pending["state"], "fulfilled");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "fulfilled");
 
@@ -470,7 +470,7 @@ fn issue_59046_reopen_respects_picked_lease_cap_and_pending_reservations() {
         .unwrap();
     ctx.db.run("UPDATE submissions SET closing = 1, finding_id = NULL WHERE lease = ? AND pr = 59101", [&lease_id]).unwrap();
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let allowed = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id })), "sub-reopen-3").unwrap();
+    let allowed = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59101, "finding_id": fnd_id, "closing": false })), "sub-reopen-3").unwrap();
     assert_eq!(allowed["state"], "active");
     assert_eq!(lease_row(&ctx, &lease_id).unwrap().unwrap().state, "active");
 
@@ -512,7 +512,7 @@ fn issue_59046_reopen_respects_picked_lease_cap_and_pending_reservations() {
     assert!(has_active_lease_room(&ctx, penalized).unwrap());
 
     let pen_row = lease_row(&ctx, &pen_lease).unwrap().unwrap();
-    let pen_blocked = link_submission(&ctx, &pen_actor, &pen_row, &object(json!({ "pr": 59102, "finding_id": pen_fnd })), "sub-pen-reopen").unwrap();
+    let pen_blocked = link_submission(&ctx, &pen_actor, &pen_row, &object(json!({ "pr": 59102, "finding_id": pen_fnd, "closing": false })), "sub-pen-reopen").unwrap();
     assert_eq!(pen_blocked["closing"], false);
     assert_eq!(pen_blocked["state"], "fulfilled");
     assert_eq!(lease_row(&ctx, &pen_lease).unwrap().unwrap().state, "fulfilled");
@@ -521,7 +521,7 @@ fn issue_59046_reopen_respects_picked_lease_cap_and_pending_reservations() {
     ctx.db.run("UPDATE leases SET picked = 0 WHERE id = ?", [&pen_lease]).unwrap();
     ctx.db.run("UPDATE submissions SET closing = 1, finding_id = NULL WHERE lease = ? AND pr = 59102", [&pen_lease]).unwrap();
     let pen_row = lease_row(&ctx, &pen_lease).unwrap().unwrap();
-    let non_picked_ok = link_submission(&ctx, &pen_actor, &pen_row, &object(json!({ "pr": 59102, "finding_id": pen_fnd })), "sub-pen-nonpicked").unwrap();
+    let non_picked_ok = link_submission(&ctx, &pen_actor, &pen_row, &object(json!({ "pr": 59102, "finding_id": pen_fnd, "closing": false })), "sub-pen-nonpicked").unwrap();
     assert_eq!(non_picked_ok["state"], "active");
     assert_eq!(lease_row(&ctx, &pen_lease).unwrap().unwrap().state, "active");
 }
@@ -574,7 +574,7 @@ fn issue_59046_reopen_exclusive_lead_research_conflict_does_not_crash_or_rollbac
     // 1. Direct link_submission after PR reopens: must NOT crash with SQLITE_CONSTRAINT_UNIQUE and must commit submission update.
     ctx.db.run("UPDATE prs SET state = 'open' WHERE pr = 59201", []).unwrap();
     let row_a = lease_row(&ctx, &lease_a).unwrap().unwrap();
-    let direct = link_submission(&ctx, &actor_a, &row_a, &object(json!({ "pr": 59201, "finding_id": fnd_a })), "sub-a-correct").unwrap();
+    let direct = link_submission(&ctx, &actor_a, &row_a, &object(json!({ "pr": 59201, "finding_id": fnd_a, "closing": false })), "sub-a-correct").unwrap();
     assert_eq!(direct["closing"], false, "{direct}");
     assert_eq!(direct["state"], "fulfilled", "{direct}");
     assert_eq!(lease_row(&ctx, &lease_a).unwrap().unwrap().state, "fulfilled");
@@ -610,7 +610,8 @@ fn issue_59046_reopen_exclusive_lead_research_conflict_does_not_crash_or_rollbac
     let wh = handle_event(&ctx, &ev, "wh-reopen-exclusive").unwrap();
     assert_eq!(wh["recorded"], true, "{wh}");
     assert_eq!(wh["intake"], fnd_a, "{wh}");
-    assert_eq!(wh["link"]["closing"], false, "{wh}");
+    // Issue #111132: webhook link omits `closing`, so an already-closing submission on a fulfilled lease stays closing=true.
+    assert_eq!(wh["link"]["closing"], true, "{wh}");
     assert_eq!(wh["link"]["state"], "fulfilled", "{wh}");
     assert_eq!(ctx.db.get::<String>("SELECT state FROM prs WHERE pr = 59201", []).unwrap().as_deref(), Some("open"));
     assert_eq!(ctx.db.get::<String>("SELECT state FROM intake WHERE id = ?", [&fnd_a]).unwrap().as_deref(), Some("intake"));
@@ -654,8 +655,8 @@ fn issue_59046_reopen_after_silence_refreshes_expires_at_and_survives_sweep_and_
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
     assert!(row.expires_at < iso(reopen_at), "precondition: stale expires_at is in the past");
 
-    // Correct to closing=false: lease reopens with refreshed expires_at and unchanged last_heartbeat_at.
-    let reopened_resp = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59301, "finding_id": fnd_id })), "sub-sil-reopen").unwrap();
+    // Correct to explicit closing=false: lease reopens with refreshed expires_at and unchanged last_heartbeat_at.
+    let reopened_resp = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59301, "finding_id": fnd_id, "closing": false })), "sub-sil-reopen").unwrap();
     assert_eq!(reopened_resp["state"], "active", "{reopened_resp}");
     let reopened = lease_row(&ctx, &lease_id).unwrap().unwrap();
     assert_eq!(reopened.state, "active");
@@ -685,7 +686,7 @@ fn issue_59046_reopen_after_silence_refreshes_expires_at_and_survives_sweep_and_
     env.clock.store(near_hard, Ordering::SeqCst);
     let hb_before_near = lease_row(&ctx, &lease_id).unwrap().unwrap().last_heartbeat_at;
     let row = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let near_resp = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59302, "finding_id": fnd_id })), "sub-sil-reopen-2").unwrap();
+    let near_resp = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 59302, "finding_id": fnd_id, "closing": false })), "sub-sil-reopen-2").unwrap();
     assert_eq!(near_resp["state"], "active", "{near_resp}");
     let near_reopened = lease_row(&ctx, &lease_id).unwrap().unwrap();
     assert_eq!(near_reopened.expires_at, near_reopened.hard_deadline);

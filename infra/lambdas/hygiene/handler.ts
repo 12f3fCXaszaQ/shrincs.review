@@ -123,6 +123,8 @@ export interface HygieneDeps {
   repoUrl: string; // https://github.com/<CONTENT_REPO>, from configuration (ADR 0001)
   /** Clock for the re-evaluation deadline (tests); defaults to Date.now. */
   nowMs?: () => number;
+  /** Optional sleep override for best-effort event retry tests. */
+  sleepMs?: (ms: number) => Promise<void>;
 }
 
 // The PR form parser lives with the other PR rules so the local presubmit check reads a body the same way.
@@ -154,6 +156,36 @@ const commentOrLog = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number,
       Effect.logWarning("hygiene.comment_failed").pipe(Effect.annotateLogs({ pr, stage, ...describePortError(error) })),
     ),
   );
+});
+
+/** Retry delays for best-effort Task API `postEvent` calls (`pr.opened`, `pr.synchronized`, `pr.checks`, #88279). */
+export const POST_EVENT_RETRY_WAITS_MS = [200, 500] as const;
+
+function isTransientPostEventError(error: unknown): boolean {
+  const { status } = describePortError(error);
+  return status === undefined || status === 429 || status >= 500;
+}
+
+/**
+ * Post an event to the Task API with bounded retries on transient failures (5xx, 429, network/timeout).
+ * Logs a structured warning with HTTP status and attempt count on final failure instead of silently swallowing it (#88279).
+ */
+const postEventBestEffort = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number, ev: Record<string, unknown>): Effect.fn.Return<boolean> {
+  const sleep = deps.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let lastError: unknown;
+  let attempts = 0;
+  for (let i = 0; i <= POST_EVENT_RETRY_WAITS_MS.length; i++) {
+    attempts++;
+    const outcome = yield* Effect.result(port(() => deps.api.postEvent(ev)));
+    if (Result.isSuccess(outcome)) return true;
+    lastError = outcome.failure;
+    if (!isTransientPostEventError(lastError) || i === POST_EVENT_RETRY_WAITS_MS.length) break;
+    yield* Effect.promise(() => sleep(POST_EVENT_RETRY_WAITS_MS[i]!));
+  }
+  yield* Effect.logWarning("hygiene.post_event_failed").pipe(
+    Effect.annotateLogs({ pr, event_type: String(ev.type ?? ""), attempts, ...describePortError(lastError) }),
+  );
+  return false;
 });
 
 /** Loggable fields of a port failure: its tag and HTTP status when it has them, and its message. */
@@ -726,15 +758,15 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   if (!shouldClose && live && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
     const ev = yield* intakeEvent(deps, pr, decision);
     if (kind === "pull_request.synchronize") ev.type = "pr.synchronized";
-    // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
-    const posted = yield* Effect.isSuccess(port(() => deps.api.postEvent(ev)));
+    // Retry transient Task API failures and log non-2xx instead of silently swallowing (#88279).
+    const posted = yield* postEventBestEffort(deps, pr.number, ev);
     if (posted && ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
   } else if (!shouldClose && live && authorChecks(decision) === "passing") {
     // Any other run of the gate on an open PR (a review, a label, ready for review, or the bounded open-PR recheck)
     // that is passing, including wait-only failures such as approval-required, tells the Task API so. Without this a
     // PR that failed once and later passed or began waiting on approvals stayed `failing-pr` until its next push and
-    // blocked its author's leases (issues 17658, 52123). Best effort, like the above.
-    yield* Effect.isSuccess(port(() => deps.api.postEvent({ type: "pr.checks", pr: pr.number, conclusion: "success", head_sha: pr.head_sha })));
+    // blocked its author's leases (issues 17658, 52123, 88279).
+    yield* postEventBestEffort(deps, pr.number, { type: "pr.checks", pr: pr.number, conclusion: "success", head_sha: pr.head_sha });
   }
   if (Result.isFailure(tip)) return yield* Effect.fail(tip.failure);
   if (Result.isFailure(reconciliation)) return yield* Effect.fail(reconciliation.failure);

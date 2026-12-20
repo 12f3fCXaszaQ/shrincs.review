@@ -260,8 +260,11 @@ impl Server {
 
     /// The answer to a write that cannot wait any longer.
     fn busy(&self, call: &Call) -> Reply {
-        self.app.record_write_refusal();
-        refusal(&call.c, turns::busy().into())
+        let refusals = self.app.record_write_refusal();
+        let waiting = self.turns.waiting();
+        let saturated = waiting > 0 || self.turns.any_full();
+        let retry = turns::adaptive_retry_after(saturated, waiting, refusals);
+        refusal(&call.c, turns::busy_with(retry).into())
     }
 
     /// One of the steps before a request may cost something. They have connections of their own: commands must not wait for public reads.
@@ -332,15 +335,24 @@ impl Server {
                 w = waited => w,
             };
             let Ok(Some((turn, permit))) = waited else { return self.busy(&call) };
+            let lock_deadline = until.into_std();
             let (this, admitted) = (self.clone(), admitted.clone());
             let out = spawn_blocking(move || {
                 // From here on it runs to its end, whatever the client does, and the shutdown waits for it.
                 let _held = (permit, admitted);
-                let mut db = Db::hold_in_turn(&this.writer, &this.turns, turn);
+                // Issue #118161: bound writer acquisition by the request deadline so a background writer stall
+                // never lets a write mutate the DB after the caller/CDN already timed out.
+                let Some(mut db) = Db::try_hold_in_turn(&this.writer, &this.turns, turn, lock_deadline) else {
+                    return Ok(this.busy(&call));
+                };
                 if class == Class::Assign && round < 3 {
                     let ctx = this.app.ctx(db);
                     let ready = prepared::ready(&ctx);
                     match ctx.into_db() { Some(d) if ready => db = d, _ => return Err((call, active)) }
+                }
+                if std::time::Instant::now() >= lock_deadline {
+                    drop(db);
+                    return Ok(this.busy(&call));
                 }
                 let reply = this.app.answer(call, db);
                 drop(active);
@@ -672,13 +684,25 @@ fn clients(s: &mut Settings, stop: &Stop, hooks: &Hooks, log: &Log) -> Result<(C
     Ok((clients, fetcher))
 }
 
+/// Threshold (ms) above which a background job's writer execution logs a slow-hold warning (#118161).
+const SLOW_WRITER_HOLD_MS: u64 = 5_000;
+
 /// A job that uses the database, on a blocking thread.
-fn job(server: &Arc<Server>, run: impl Fn(&Ctx) -> Res + Send + Sync + 'static) -> Job {
-    let (server, run) = (server.clone(), Arc::new(run));
+fn job(server: &Arc<Server>, name: &'static str, log: &Log, run: impl Fn(&Ctx) -> Res + Send + Sync + 'static) -> Job {
+    let (server, log, run) = (server.clone(), log.clone(), Arc::new(run));
     Arc::new(move || {
-        let (server, run) = (server.clone(), run.clone());
+        let (server, log, run) = (server.clone(), log.clone(), run.clone());
         async move {
-            let done = spawn_blocking(move || run(&server.app.ctx(Db::hold(&server.writer)))).await;
+            let done = spawn_blocking(move || {
+                let db = Db::hold(&server.writer);
+                let started = Instant::now();
+                let res = run(&server.app.ctx(db));
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if elapsed_ms >= SLOW_WRITER_HOLD_MS {
+                    log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": name, "held_ms": elapsed_ms })));
+                }
+                res
+            }).await;
             done.map_err(|_| Fault::Defect)?.map_err(|_| Fault::Failure)
         }.boxed()
     })
@@ -780,7 +804,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     // for the downtime before listening so no request expires them without the grace (#28884). Fail-open on purpose: a failure
     // alerts and the server still listens; the first 30 s tick retries it, and requests in between sweep without the grace.
     let grace = |ctx: &Ctx| apply_worker_outage_grace(ctx, ctx.now()).map(drop);
-    if job(&server, grace)().await.is_err() {
+    if job(&server, "outage-grace", &log, grace)().await.is_err() {
         log("ALERT api-worker-failed {\"stage\":\"outage-grace\",\"error\":\"failure\"}");
     }
     let socket = TcpListener::bind((s.hostname.as_str(), s.port)).await.map_err(|e| format!("cannot listen on {}:{}: {e}", s.hostname, s.port))?;
@@ -788,18 +812,21 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     server.clone().prepare_soon(&Handle::current());
     let reviews = s.auto_review.is_some();
     let (checked, stopping, line) = (Mutex::new(CheckedAt::default()), stop.clone(), log.clone());
-    let (dispatch_stop, resettled) = (stop.clone(), server.clone());
+    let (dispatch_stop, dispatch_reader, resettled, resettle_log) = (stop.clone(), server.clone(), server.clone(), log.clone());
     let jobs = Jobs {
         sweep: {
-            let (server, sweep) = (server.clone(), job(&server, move |ctx| { grace(ctx)?; sweep(ctx, ctx.now(), None).map(drop) }));
+            let (server, sweep) = (server.clone(), job(&server, "sweep", &log, move |ctx| { grace(ctx)?; sweep(ctx, ctx.now(), None).map(drop) }));
             Arc::new(move || { let (server, sweep) = (server.clone(), sweep.clone()); async move { server.prepare().await; sweep().await }.boxed() })
         },
-        dispatch: reviews.then(|| job(&server, move |ctx| autoreview::dispatch(ctx, &|| dispatch_stop.stopped()).map(drop))),
-        resettle: reviews.then(|| Arc::new(move |id: String| job(&resettled, move |ctx| autoreview::resettle(ctx, &id).map(drop))()) as Arc<dyn Fn(String) -> Work + Send + Sync>),
+        dispatch: reviews.then(|| job(&server, "auto-review-dispatch", &log, move |ctx| {
+            let make_reader = || dispatch_reader.reader();
+            autoreview::dispatch_with_reader(ctx, &|| dispatch_stop.stopped(), Some(&make_reader)).map(drop)
+        })),
+        resettle: reviews.then(|| Arc::new(move |id: String| job(&resettled, "auto-review-resettle", &resettle_log, move |ctx| autoreview::resettle(ctx, &id).map(drop))()) as Arc<dyn Fn(String) -> Work + Send + Sync>),
         content_sync: content_sync.clone().map(|c| Arc::new(Synced(c)) as Arc<dyn Syncing>),
         content_interval_seconds: s.content_sync.as_ref().and_then(|c| c.interval_seconds),
         export_data: s.export_dir.clone().map(|dir| export_job(&server, dir, s.db_path.clone())),
-        reconcile_prs: clients.pull_reader.is_some().then(|| job(&server, move |ctx| reconcile_prs(ctx, &mut checked.lock(), &|| stopping.stopped(), &|l| line(l)).map(drop))),
+        reconcile_prs: clients.pull_reader.is_some().then(|| job(&server, "pr-reconcile", &log, move |ctx| reconcile_prs(ctx, &mut checked.lock(), &|| stopping.stopped(), &|l| line(l)).map(drop))),
         reconcile_interval_seconds: Some(pr_reconcile::INTERVAL_SECONDS as f64),
         log: log.clone(),
     };

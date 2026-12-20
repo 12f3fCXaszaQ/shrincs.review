@@ -88,9 +88,17 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     let resets_at = iso(now - now.rem_euclid(DAY) + DAY);
     let since = iso(now - 24 * HOUR);
     let active = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", [p.id])?;
-    let non_submitted = ctx.db.count(
-        "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", params![p.id, since],
-    )?;
+    // Match `people::limits` hoarding exclusion (`already-reported`, `guardrail`, `submitted`, and system reasons, #113627).
+    let excluded = ["submitted", "already-reported", crate::guardrail::GUARDRAIL_REASON]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(strings(ctx.policy.at(&["leases", "system_release_reasons"])));
+    let mut non_sub_args = crate::db::Args::default();
+    let non_sub_sql = format!(
+        "SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason NOT IN {} AND ended_at >= {}",
+        non_sub_args.put(p.id), non_sub_args.list(excluded), non_sub_args.put(since),
+    );
+    let non_submitted = ctx.db.count(&non_sub_sql, non_sub_args.params())?;
     let fulfilled = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", [p.id])?;
     // Report only headroom whose rules are enforced from these tables today. Point caps settle by acceptance day, not
     // by the ledger's posting timestamp, so deriving them from today's ledger rows would misreport posting time.
@@ -601,10 +609,33 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         Some(kind @ ("pr.closed" | "pr.merged")) => pr_ended(ctx, ev, int("pr")?, kind == "pr.merged", request_id),
         Some("pr.checks") => {
             let pr = int("pr")?;
+            let conclusion = text("conclusion");
+            let head_sha = ev.get("head_sha").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let now = ctx.now_iso();
             // Only an open pull request can be failing (protocol 5.2: the remedies are fix or close).
+            // Issue #88279: ignore stale `failure` check events for an older head SHA once `prs.head_sha`
+            // has moved ahead; passing checks clear `failing_since` and advance `head_sha`.
             ctx.db.run(
-                "UPDATE prs SET failing_since = CASE WHEN state = 'open' AND ?1 = 'failure' THEN COALESCE(failing_since, ?2) ELSE NULL END, updated_at = CASE WHEN state = 'open' THEN ?2 ELSE updated_at END WHERE pr = ?3",
-                params![text("conclusion"), ctx.now_iso(), pr],
+                "UPDATE prs SET
+                  failing_since = CASE
+                    WHEN state = 'open' AND ?1 = 'failure' THEN
+                      CASE
+                        WHEN head_sha IS NOT NULL AND ?4 IS NOT NULL AND head_sha != ?4 THEN failing_since
+                        ELSE COALESCE(failing_since, ?2)
+                      END
+                    ELSE NULL
+                  END,
+                  head_sha = CASE
+                    WHEN state = 'open' AND ?1 != 'failure' AND ?4 IS NOT NULL THEN ?4
+                    WHEN state = 'open' AND head_sha IS NULL AND ?4 IS NOT NULL THEN ?4
+                    ELSE head_sha
+                  END,
+                  updated_at = CASE
+                    WHEN state = 'open' AND NOT (?1 = 'failure' AND head_sha IS NOT NULL AND ?4 IS NOT NULL AND head_sha != ?4) THEN ?2
+                    ELSE updated_at
+                  END
+                WHERE pr = ?3",
+                params![conclusion, now, pr, head_sha],
             )?;
             Ok(json!({ "pr": pr }))
         }
@@ -677,6 +708,8 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
     let named = ev.get("lease").and_then(Value::as_str).filter(|l| !l.is_empty());
     let text = |key: &str| ev.get(key).and_then(Value::as_str);
     let failing = text("checks") == Some("failing");
+    let head_sha = text("head_sha").filter(|s| !s.is_empty());
+    let is_opened = text("type") == Some("pr.opened");
     let now = ctx.now_iso();
     ctx.db.tx(|| {
         // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
@@ -687,15 +720,25 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
         // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
         // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
         // reopen a merged pull request, so nothing is lost by ignoring the event.
-        if ctx.db.get::<String>("SELECT state FROM prs WHERE pr = ?", [pr])?.as_deref() == Some("merged") {
+        let existing = ctx.db.get::<(String, Option<String>)>("SELECT state, head_sha FROM prs WHERE pr = ?", [pr])?;
+        if existing.as_ref().is_some_and(|(s, _)| s == "merged") {
             return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
         }
-        ctx.db.run(
-            "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'open', ?, ?, ?)
-              ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
-              failing_since = CASE WHEN ? = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END",
-            params![pr, author, failing.then_some(&now), lease.as_ref().map(|l| &l.id), now, failing],
-        )?;
+        // Issue #88279: a delayed `pr.opened` failure for an older commit must not clobber a newer open head SHA.
+        let stale_opened_failure = is_opened
+            && failing
+            && existing.as_ref().is_some_and(|(s, cur_sha)| {
+                s == "open" && cur_sha.as_deref().is_some_and(|cur| head_sha.is_some_and(|incoming| cur != incoming))
+            });
+        if !stale_opened_failure {
+            ctx.db.run(
+                "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at, head_sha) VALUES (?, ?, 'open', ?, ?, ?, ?)
+                  ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
+                  head_sha = COALESCE(excluded.head_sha, prs.head_sha),
+                  failing_since = CASE WHEN ? = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END",
+                params![pr, author, failing.then_some(&now), lease.as_ref().map(|l| &l.id), now, head_sha, failing],
+            )?;
+        }
         // Links to this PR from anyone but its author are void, and so is a fulfilment such a link caused.
         void_foreign_submissions(ctx, pr, author, request_id, WEBHOOK)?;
         let mut out = Object::new();
@@ -763,7 +806,28 @@ fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> 
             return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
         }
         let state = if merged { "merged" } else { "closed" };
-        ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
+        let updated = ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
+        if !merged && updated == 0 {
+            // Issue #75056: when `pr.opened` was missed and the PR closes unmerged, `UPDATE prs` matches 0 rows
+            // and leaves orphan submissions treated as open via `COALESCE(p.state, 'open')`. Upsert a closed
+            // PR row whenever an author or linked submission/intake identifies it.
+            let sub = ctx.db.get::<(i64, String)>(
+                "SELECT l.holder, s.lease FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ? ORDER BY s.closing DESC, s.at ASC LIMIT 1",
+                [pr],
+            )?;
+            let author = js::integer(ev.get("author"))
+                .filter(|a| *a > 0)
+                .or_else(|| sub.as_ref().map(|s| s.0))
+                .or_else(|| ctx.db.get::<i64>("SELECT author FROM intake WHERE pr = ? LIMIT 1", [pr]).ok().flatten());
+            if let Some(author) = author.filter(|a| *a > 0) {
+                let lease = sub.as_ref().filter(|s| s.0 == author).map(|s| s.1.as_str());
+                ctx.db.run(
+                    "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'closed', NULL, ?, ?)
+                     ON CONFLICT(pr) DO UPDATE SET state = CASE WHEN prs.state = 'merged' THEN prs.state ELSE 'closed' END, failing_since = NULL, updated_at = excluded.updated_at",
+                    params![pr, author, lease, now],
+                )?;
+            }
+        }
         let intake = ctx.db.get::<(String, String)>("SELECT id, state FROM intake WHERE pr = ?", [pr])?;
         if let Some((id, prior)) = intake.as_ref().filter(|i| i.1 != "redacted") {
             let next = if merged { "merged" } else { "withdrawn" };

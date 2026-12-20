@@ -106,6 +106,17 @@ impl IndexedOpenTask {
     }
 }
 
+#[derive(Clone)]
+struct MergedRecordRef {
+    id: String,
+    kind: String,
+    state: String,
+    title: String,
+    author: Option<i64>,
+    targets: Vec<String>,
+    words: HashSet<String>,
+}
+
 #[derive(Default)]
 struct RepoTaskMeta {
     locus: LocusIndex,
@@ -114,6 +125,10 @@ struct RepoTaskMeta {
     follow_up_by_id: HashMap<String, (String, String, Option<i64>)>,
     topics_by_task: HashMap<String, Vec<TopicRef>>,
     topics_by_target: HashMap<String, Vec<TopicRef>>,
+    /// Lightweight merged findings/graveyard records for pre-claim settlement visibility (#102515).
+    merged_records: Vec<MergedRecordRef>,
+    merged_by_target: HashMap<String, Vec<usize>>,
+    merged_by_subject: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -167,8 +182,40 @@ fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
             put(topics_by_target.entry(target.clone()).or_default(), topic);
         }
     }
+    let mut merged_records: Vec<MergedRecordRef> = vec![];
+    let mut merged_by_target: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut merged_by_subject: HashMap<String, Vec<usize>> = HashMap::new();
+    for r in atlas.records.values() {
+        let include = match r.kind.as_str() {
+            "finding" => !matches!(r.state.as_str(), "withdrawn" | "refuted" | "duplicate" | "out-of-scope" | "intake-rejected"),
+            "graveyard" => !matches!(r.state.as_str(), "rejected" | "deprecated"),
+            _ => false,
+        };
+        if !include {
+            continue;
+        }
+        let idx = merged_records.len();
+        for target in &r.targets {
+            merged_by_target.entry(target.clone()).or_default().push(idx);
+        }
+        let subject = r.parent_task.as_deref().or_else(|| r.pinned.as_deref().and_then(|rec| rec.str("subject"))).filter(|s| !s.is_empty()).map(str::to_owned);
+        if let Some(sub) = subject.as_deref() {
+            merged_by_subject.entry(sub.to_owned()).or_default().push(idx);
+        }
+        merged_records.push(MergedRecordRef {
+            id: r.id.clone(),
+            kind: r.kind.clone(),
+            state: r.state.clone(),
+            title: r.title.clone(),
+            author: r.authors.first().copied(),
+            targets: r.targets.clone(),
+            words: title_words(&r.title).collect(),
+        });
+    }
     let follow_up_by_id = follow_ups.into_iter().map(|f| (f.id, (f.title, f.question, f.credited.first().copied()))).collect();
-    repo.memo.set(RepoTaskMeta { locus, repo_task_pins, follow_up_by_id, topics_by_task, topics_by_target });
+    repo.memo.set(RepoTaskMeta {
+        locus, repo_task_pins, follow_up_by_id, topics_by_task, topics_by_target, merged_records, merged_by_target, merged_by_subject,
+    });
     Ok(repo.memo.peek().unwrap())
 }
 
@@ -1483,13 +1530,70 @@ fn open_answer_prs(ctx: &Ctx, task: &str) -> Res<Vec<i64>> {
         "SELECT pr FROM (
            SELECT s.pr AS pr
            FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
-           WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
+           WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL)
+             AND (p.state = 'open' OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))
            UNION
            SELECT p.pr AS pr
            FROM leases l JOIN prs p ON p.lease = l.id
            WHERE l.task = ?1 AND p.state = 'open'
          ) ORDER BY pr", [task],
     )
+}
+
+/// Advisory merged findings and graveyard records covering the same target/subject as `row` (#102515).
+/// Skipped for independent review kinds so reviewers are not biased by peer work before claiming.
+fn related_merged_records(ctx: &Ctx, row: &TaskRow, targets: &[String], title: &str, boundary: &str) -> Res<Vec<Value>> {
+    if listed(ctx, "review_kinds", &row.kind) || row.kind == UNSOLICITED {
+        return Ok(vec![]);
+    }
+    let meta = repo_task_meta(ctx)?;
+    if meta.merged_records.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut candidates: HashSet<usize> = HashSet::new();
+    let mut direct_subject: HashSet<usize> = HashSet::new();
+    for key in std::iter::once(row.id.as_str()).chain(row.subject.as_deref()) {
+        if let Some(indices) = meta.merged_by_subject.get(key) {
+            direct_subject.extend(indices.iter().copied());
+            candidates.extend(indices.iter().copied());
+        }
+    }
+    for target in targets {
+        if let Some(indices) = meta.merged_by_target.get(target) {
+            candidates.extend(indices.iter().copied());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
+    let task_words: HashSet<String> = title_words(title).collect();
+    let target_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut scored: Vec<(bool, usize, usize, &MergedRecordRef)> = candidates
+        .into_iter()
+        .map(|i| {
+            let rec = &meta.merged_records[i];
+            let is_direct = direct_subject.contains(&i);
+            let word_overlap = rec.words.iter().filter(|w| task_words.contains(*w)).count();
+            let target_overlap = rec.targets.iter().filter(|t| target_set.contains(t.as_str())).count();
+            (is_direct, word_overlap, target_overlap, rec)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then_with(|| locale_cmp(&a.3.id, &b.3.id)));
+    Ok(scored
+        .into_iter()
+        .take(6)
+        .map(|(is_direct, _, _, rec)| {
+            let matched_targets: Vec<&str> = rec.targets.iter().map(String::as_str).filter(|t| target_set.contains(t)).collect();
+            json!({
+                "id": rec.id,
+                "kind": rec.kind,
+                "state": rec.state,
+                "direct_subject_match": is_direct,
+                "matched_targets": matched_targets,
+                "title": envelope(ctx, &neutralize(&rec.title), &rec.id, rec.author, Some(boundary)),
+            })
+        })
+        .collect())
 }
 
 /// None when there is no such task. `boundary`: None draws one.
@@ -1631,6 +1735,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     };
     let wrap = |text: &str, suffix: &str| if trusted { text.into() } else { envelope(ctx, text, &format!("{}{suffix}", row.id), author, Some(boundary)) };
     let alternatives = if !reservable && own_lease.is_none() { suggest_alternatives(ctx, &row.id, input, 4, Some(boundary))? } else { vec![] };
+    let related = related_merged_records(ctx, &row, &targets, &title, boundary)?;
 
     let mut out = json!({
         "generated_at": live.now_iso, "boundary": boundary, "task_id": row.id, "kind": row.kind, "availability": availability,
@@ -1677,6 +1782,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     out["claim_command"] = claim_command(ctx, &row.id).into();
     if !alternatives.is_empty() {
         out["alternatives"] = alternatives.into();
+    }
+    if !related.is_empty() {
+        out["related_merged_records"] = related.into();
     }
     caller.add_standing(&mut out);
     Ok(Some(out))

@@ -871,6 +871,9 @@ impl ContentSync {
         // The writer is free from here on.
         drop(ctx);
         let writer_ms = held.elapsed().as_millis() as u64;
+        if writer_ms >= 5_000 {
+            self.log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": "content-sync", "held_ms": writer_ms, "sha": target.sha })));
+        }
         if !rollback_failed {
             self.remove(&stage);
         }

@@ -1206,7 +1206,7 @@
      },
      "targets": {
       "type": "array",
-      "description": "Optional record IDs the question is about (from draft_question candidate_targets or search).",
+      "description": "Optional list of up to 20 record IDs the question is about (from draft_question candidate_targets or search); required under a question-sourcing lease and must include the lease's area target ID.",
       "maxItems": 20,
       "items": {
        "type": "string",

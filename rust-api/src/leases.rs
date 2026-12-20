@@ -24,8 +24,8 @@ use crate::{
     people::{PersonRow, effective_tier, is_badge, is_conflicted, limits, new_account_allowance, on_probation, person_row, require_person, sync_exception},
     replenish::{is_sourcing, replenish, sourcing_progress, sourcing_refusal},
     tasks::{
-        answered_duplicates, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, Withheld, WithheldSets, all_slot_counts, answer_of, answer_record_authors,
-        answer_record_lease, answered_duplicate_index, answered_or_pending_task_ids, derive_ctx, has_pending_answer, live_state, memoized_reads, next_id, question_pick_embargo, record_review_history,
+        FOLLOW_UP_REMOVED, LIVE_LEASE_SQL, SUBJECT_DECIDED, SUBJECT_REMOVED, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, Withheld, WithheldSets, all_slot_counts, answer_of, answer_record_authors,
+        answer_record_lease, answered_duplicate_index, answered_duplicates, answered_or_pending_task_ids, derive_ctx, has_pending_answer, is_answerable_kind, live_state, memoized_reads, next_id, question_pick_embargo, record_review_history,
         settle_answered, single_answer_kinds, task_display_title, task_duplicate_texts, task_row, unique_pin_ids, withheld, withheld_sets,
     },
     throughput::{LEASE_HAS_HOLDER_PR_SQL, is_schnitzel, throughput},
@@ -286,9 +286,43 @@ impl TaskWarning {
     }
 }
 
+fn is_task_source_removed(ctx: &Ctx, t: &TaskRow) -> Res<bool> {
+    if t.base_state != "done" && t.base_state != "retired" {
+        return Ok(false);
+    }
+    let reason = ctx.db.get::<Option<String>>(
+        "SELECT reason FROM audit WHERE object = ? AND op = 'task.state' ORDER BY seq DESC LIMIT 1",
+        [&t.id],
+    )?.flatten();
+    if matches!(reason.as_deref(), Some(FOLLOW_UP_REMOVED | SUBJECT_REMOVED)) {
+        return Ok(true);
+    }
+    Ok(t.base_state == "done"
+        && is_answerable_kind(ctx, &t.kind)
+        && reason.as_deref() != Some(SUBJECT_DECIDED)
+        && answer_of(ctx, &t.id, &t.kind)?.is_none())
+}
+
 pub fn other_answer_warning(ctx: &Ctx, t: &TaskRow, l: &LeaseRow) -> Res<Option<TaskWarning>> {
     let done = t.base_state == "done";
-    if l.state != "active" || is_misalignment_task(t) || is_focus_lab_task(t) || (!done && !ctx.policy.lists(&["dispatch", "single_answer_kinds"], &t.kind)) {
+    let retired = t.base_state == "retired";
+    if l.state != "active" || is_misalignment_task(t) || is_focus_lab_task(t) || (!done && !retired && !ctx.policy.lists(&["dispatch", "single_answer_kinds"], &t.kind)) {
+        return Ok(None);
+    }
+    if retired {
+        let removed = ctx.db.get::<(Option<String>, String)>(
+            "SELECT reason, at FROM audit WHERE object = ? AND op = 'task.state' AND new_state = 'retired' ORDER BY seq DESC LIMIT 1",
+            [&t.id],
+        )?;
+        if let Some((Some(r), at)) = removed && r == SUBJECT_REMOVED {
+            return Ok(Some(TaskWarning {
+                kind: "task-source-removed",
+                detail: "the source record for this task is no longer present; stop and release with reason cannot-assess",
+                since: (!at.is_empty()).then_some(at),
+                answers: None,
+                prs: vec![],
+            }));
+        }
         return Ok(None);
     }
     let merged = ctx.db.all::<(i64, String)>(
@@ -322,12 +356,35 @@ pub fn other_answer_warning(ctx: &Ctx, t: &TaskRow, l: &LeaseRow) -> Res<Option<
     }
     let other_lease = ans.as_ref().is_some_and(|a| a.leases.iter().any(|id| *id != l.id));
     if done || !merged.is_empty() || !other.is_empty() || other_lease {
-        let state_at = if done {
-            ctx.db.get::<String>("SELECT at FROM audit WHERE object = ? AND op = 'task.state' AND new_state = 'done' ORDER BY seq DESC LIMIT 1", [&t.id])?
+        let state_change = if done {
+            ctx.db.get::<(Option<String>, String)>("SELECT reason, at FROM audit WHERE object = ? AND op = 'task.state' AND new_state = 'done' ORDER BY seq DESC LIMIT 1", [&t.id])?
         } else { None };
+        let (state_reason, state_at) = match state_change {
+            Some((r, at)) => (r, Some(at)),
+            None => (None, None),
+        };
         let times = merged.iter().map(|r| r.1.clone()).chain(ans.and_then(|a| a.merged_at)).chain(state_at);
+        let since = times.filter(|s| !s.is_empty()).min();
+        // Issue #109107: when the task moved to `done` with no merged answers, PRs, or other answering leases
+        // (e.g. `FOLLOW_UP_REMOVED`), emit `task-source-removed` instructing the holder to release as `cannot-assess`
+        // rather than misleadingly claiming `task-already-answered` / `already-reported`.
+        let source_removed = done
+            && merged.is_empty()
+            && other.is_empty()
+            && !other_lease
+            && (matches!(state_reason.as_deref(), Some(FOLLOW_UP_REMOVED | SUBJECT_REMOVED))
+                || (is_answerable_kind(ctx, &t.kind) && state_reason.as_deref() != Some(SUBJECT_DECIDED)));
+        if source_removed {
+            return Ok(Some(TaskWarning {
+                kind: "task-source-removed",
+                detail: "the source record for this task is no longer present; stop and release with reason cannot-assess",
+                since,
+                answers: None,
+                prs: vec![],
+            }));
+        }
         return Ok(Some(TaskWarning {
-            kind: "task-already-answered", detail: "this task is already answered/done; stop and release with reason already-reported", since: times.filter(|s| !s.is_empty()).min(),
+            kind: "task-already-answered", detail: "this task is already answered/done; stop and release with reason already-reported", since,
             answers: Some(other), prs: merged.into_iter().map(|r| r.0).collect(),
         }));
     }
@@ -988,9 +1045,10 @@ pub fn review_debt_withholds(ctx: &Ctx, p: &PersonRow, open_review_slots: impl F
 
 /// A directed question (ADR 0037 amendment of 2026-12-12, `dispatch-2`): while the launch switch `launch_open_tiers`
 /// is on, a task of a `dispatch.directed_kinds` kind (any kind when the key is absent) whose priority is at least
-/// `dispatch.directed_priority_min`. Next-task offers its free slots before ordinary reviews (only high/critical
-/// finding reviews come first), and review debt (REQ-546) does not withhold it. Without the key, or with the launch
-/// switch off, no task is directed and the ADR 4005 order applies unchanged.
+/// `dispatch.directed_priority_min`. Next-task offers its free slots (class 3) before non-starved object/statement
+/// reviews (class 4) and ordinary work, after high/critical finding reviews (class 0), other finding reviews (class 1),
+/// and starved object/statement reviews (class 2), and review debt (REQ-546) does not withhold it (#85966). Without
+/// the key, or with the launch switch off, no task is directed and the ADR 4005 order applies unchanged.
 /// A question already answered by a merged deliverable (`answer_of`, ADR 0037 amendment, dispatch-3) is not directed:
 /// it ranks as ordinary work, so the directed slots go to unanswered questions first. Without `id` that is not checked.
 pub fn is_directed(ctx: &Ctx, id: Option<&str>, kind: &str, priority: f64) -> Res<bool> {
@@ -3089,7 +3147,11 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
             reason: Some(reason.into()), request_id: request_id.into(), data: json!({ "ended_at": now_iso, "release_reason": reason }),
         })?;
         let mut out = Object::new();
-        if let Some(until) = review_release_cooldown(ctx, person, &l, reason, now, request_id)? {
+        // Issue #109107: releasing as `cannot-assess` after the task's source record was removed must not
+        // penalize the holder with a review cooldown or falsely claim `already-reported`.
+        let source_removed = reason == "cannot-assess"
+            && task_row(ctx, &l.task)?.is_some_and(|t| is_task_source_removed(ctx, &t).unwrap_or(false));
+        if !source_removed && let Some(until) = review_release_cooldown(ctx, person, &l, reason, now, request_id)? {
             out.insert("cooldown_until".into(), until.into());
         }
         // REQ-555: 3 premise-doubtful/blocked-* releases from different people flag the task.
@@ -3263,6 +3325,7 @@ pub fn sweep(ctx: &Ctx, now: Ms, request_id: Option<&str>) -> Res<Swept> {
     *ctx.app.state.get(LastSweep::default).0.lock() = Some(now);
     let request_id = &sweep_request_id(now, request_id);
     let out = ctx.db.tx(|| sweep_rows(ctx, now, request_id))?;
+    ctx.db.yield_lock();
     // ADR 0019: apply or expire eligibility exceptions on the timer too, so an expired exception stops counting even
     // for a person who never calls GET /me (stored tiers feed leasing, quotas and the gate). Cheap when unchanged.
     let mut ids: IndexSet<i64> = ctx.governance.exceptions.iter().map(|e| e.id).collect();
@@ -3272,9 +3335,11 @@ pub fn sweep(ctx: &Ctx, now: Ms, request_id: Option<&str>) -> Res<Swept> {
             sync_exception(ctx, p, request_id)?;
         }
     }
+    ctx.db.yield_lock();
     // ADR 0041: keep the active task window filled. After the expiries above, so a task whose lease just ended counts
     // as on offer again. Checked at most every `active_window.check_interval_seconds`.
     refill_window(ctx, request_id, false)?;
+    ctx.db.yield_lock();
     // ADR 0040: keep the question pool filled. After the expiries above, so a sourcing lease that just ended is paid
     // and its task counted as free again. Counts the pool at most every `replenish.check_interval_seconds`.
     replenish(ctx, request_id, false)?;
@@ -3478,16 +3543,25 @@ pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, requ
             return bad_input("finding-id-not-reserved-under-lease".into());
         }
         let guardrail = apply_guardrail_disclosure(ctx, &fresh, body)?;
-        let closing = is_closing(&fresh, body);
+        let prev = ctx.db.get::<(String, String, bool, Option<String>)>("SELECT claim_hash, receipt_time, closing, finding_id FROM submissions WHERE lease = ? AND pr = ?", params![l.id, pr])?;
+        let prev_closing = prev.as_ref().is_some_and(|p| p.2);
+        let explicit_closing = body.get("closing").and_then(Value::as_bool);
+        // Issue #111132: an omitted `closing` field on a repeat submission for an already-fulfilled lease
+        // (such as a `pr.opened`/`pr.synchronized` webhook or repeat link carrying `finding_id`) must not
+        // silently downgrade `closing` to false or revert `state = 'fulfilled'` back to `'active'`.
+        // Reopening a fulfilled multi-PR lease requires an explicit `closing: false`.
+        let closing = match explicit_closing {
+            Some(b) => b,
+            None if prev_closing && fresh.state == "fulfilled" => true,
+            None => is_closing(&fresh, body),
+        };
         let ends = closing && matches!(fresh.state.as_str(), "active" | "expired");
         if ends && known.is_none() && unverified_fulfilled(ctx, &fresh)? >= UNVERIFIED_SUBMISSIONS_CAP {
             return Err(unverified().into());
         }
         let hash = claim_hash(text("claim").unwrap_or(""), &string_array(body.get("targets")).unwrap_or_default(), text("evidence").unwrap_or(""), pr);
-        let prev = ctx.db.get::<(String, String, bool, Option<String>)>("SELECT claim_hash, receipt_time, closing, finding_id FROM submissions WHERE lease = ? AND pr = ?", params![l.id, pr])?;
         let now_iso = iso(now);
         let changed = prev.as_ref().is_some_and(|p| p.0 != hash);
-        let prev_closing = prev.as_ref().is_some_and(|p| p.2);
         let meta_changed = prev.as_ref().is_some_and(|p| p.2 != closing || p.3.as_deref() != finding);
         let receipt = prev.as_ref().filter(|_| !changed).map_or_else(|| now_iso.clone(), |p| p.1.clone());
         // Quick submissions are flagged, never blocked (ADR 0032), so reviewers look harder.
@@ -3521,7 +3595,7 @@ pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, requ
                 let authors = numbers(Some(&parse_json(Some(&t.subject_authors))));
                 record_review_history(ctx, Some(l.holder), &authors, t.subject.as_ref().unwrap_or(&t.id), &now_iso, "lease", None)?;
             }
-        } else if prev_closing && !closing && fresh.state == "fulfilled" && matches!(fresh.kind.as_str(), "area-review" | "lead-research") && fresh.hard_deadline > now_iso {
+        } else if explicit_closing == Some(false) && prev_closing && !closing && fresh.state == "fulfilled" && matches!(fresh.kind.as_str(), "area-review" | "lead-research") && fresh.hard_deadline > now_iso {
             // Issue #59046: correcting a multi-PR finding submission from closing=1 to closing=0 reopens the lease
             // if no other open/merged closing submission remains, the hard deadline has not passed, the holder has
             // total (and, when self-picked, picked) lease room, and no active exclusive/slot lease conflicts.

@@ -278,6 +278,14 @@ pub fn release_fulfilled_leases_for_closed_prs(ctx: &Ctx, pr: Option<i64>, reque
             if ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ? WHERE id = ? AND state = 'fulfilled'", [&now, &lease])? == 0 {
                 continue;
             }
+            // Issue #75056: ensure a closed `prs` row exists even if `pr.opened` was missed so
+            // `has_open_answer` / `open_answer_prs` do not leave the task trapped in `answer-in-review`.
+            ctx.db.run(
+                "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at)
+                 SELECT ?1, l.holder, 'closed', NULL, l.id, ?2 FROM leases l WHERE l.id = ?3
+                 ON CONFLICT(pr) DO UPDATE SET state = CASE WHEN prs.state = 'merged' THEN prs.state ELSE 'closed' END, failing_since = NULL, updated_at = excluded.updated_at",
+                params![pr, &now, &lease],
+            )?;
             append_audit(ctx, AuditInput {
                 at: now.clone(), actor: actor.into(), op: "lease.release", object: lease.clone(),
                 prior_state: Some("fulfilled".into()), new_state: Some("released".into()),

@@ -511,7 +511,7 @@ fn correcting_closing_receipt_reopens_multi_deliverable_lease_and_refuses_unsafe
     assert_eq!(link_submission(&ctx, &format!("u{holder}"), &row, &obj(json!({ "pr": 59034 })), "req-sub-1").unwrap()["state"], json!("fulfilled"));
 
     let row2 = lease_row(&ctx, &lease_id).unwrap().unwrap();
-    let corrected = link_submission(&ctx, &format!("u{holder}"), &row2, &obj(json!({ "pr": 59034, "finding_id": fnd_id })), "req-sub-2").unwrap();
+    let corrected = link_submission(&ctx, &format!("u{holder}"), &row2, &obj(json!({ "pr": 59034, "finding_id": fnd_id, "closing": false })), "req-sub-2").unwrap();
     assert_eq!((corrected["closing"].as_bool(), corrected["state"].as_str(), corrected["release_required"].as_bool()), (Some(false), Some("active"), Some(true)));
     assert!(ctx.db.exists("SELECT 1 FROM audit WHERE op = 'lease.reopen' AND object = ? AND reason = 'submission-non-closing'", [&lease_id]).unwrap());
     assert_eq!(ctx.db.count("SELECT COUNT(*) FROM audit WHERE op = 'lease.submission' AND object = ?", [&lease_id]).unwrap(), 2);

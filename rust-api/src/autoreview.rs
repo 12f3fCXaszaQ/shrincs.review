@@ -1592,7 +1592,7 @@ fn report_budget_refusal(ctx: &Ctx, refused: &'static str, now: Ms, at: String) 
 /// A sweep's snapshot can be stale after any invoke. Precheck capacity/budget and run `build_job`
 /// (which scans `repo.findings` and reads cached policy) outside `BEGIN IMMEDIATE`, then recheck
 /// capacity and spend under the short SQLite write lock of the claim.
-fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res<Claim> {
+fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Claim> {
     if in_flight_count(ctx)? as f64 >= max_in_flight {
         return Ok(Claim::Full);
     }
@@ -1615,7 +1615,16 @@ fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res
             }
         });
     }
-    let payload = match build_job(ctx, j, per_item, now) {
+    // Issue #118161: build the read-only review payload (neighbour index, file reads, 240 KiB JSON) off the
+    // writer lock on a reader connection when one is available so live writes never wait behind payload assembly.
+    let built = match reader {
+        Some(make_reader) => ctx.db.released(|| {
+            let rctx = ctx.app.ctx(make_reader());
+            build_job(&rctx, j, per_item, now)
+        }),
+        None => build_job(ctx, j, per_item, now),
+    };
+    let payload = match built {
         Ok(p) => p,
         Err(e) => {
             fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
@@ -1727,25 +1736,35 @@ fn effect_try<T>(r: Res<T>) -> Res<T> {
 /// One sequential dispatch pass. Only the next scheduled pass retries a known transient rejection.
 /// `stopped`: the server is shutting down; the next reservation is left for the restart.
 pub fn dispatch(ctx: &Ctx, stopped: &dyn Fn() -> bool) -> Res<Dispatched> {
+    dispatch_with_reader(ctx, stopped, None)
+}
+
+/// Same as `dispatch`, optionally running read-only `build_job` payload assembly off the writer lock on a reader (#118161).
+pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Dispatched> {
     let mut out = Dispatched::default();
     let Some(rt) = runtime(ctx) else { return Ok(out) };
     let per_item = js::round(js::number_of(limits(ctx).get("perItemUsd")) * M);
     let max_in_flight = rt.get("maxInFlight").and_then(Value::as_f64).unwrap_or(DEFAULT_MAX_IN_FLIGHT as f64).max(1.0);
     let function = runtime_text(ctx, "functionName").unwrap_or("");
-    for j in effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))? {
+    let jobs = effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))?;
+    ctx.db.yield_lock();
+    for j in jobs {
         // Account for the current invoke, but leave the next reservation for restart.
         if stopped() {
             break;
         }
         // An import during the last invoke may have replaced the content.
         let ctx = &ctx.current();
-        let (payload, at) = match effect_try(claim_review(ctx, &j, per_item, max_in_flight))? {
+        let (payload, at) = match effect_try(claim_review(ctx, &j, per_item, max_in_flight, reader))? {
             Claim::Full => break,
             Claim::Refused(reason) => {
                 out.refused = Some(reason);
                 break;
             }
-            Claim::Skip => continue,
+            Claim::Skip => {
+                ctx.db.yield_lock();
+                continue;
+            }
             Claim::Claimed { payload, at } => (payload, at),
         };
         let model = payload["model"].clone();
@@ -1869,6 +1888,7 @@ fn fail_job(ctx: &Ctx, j: &JobRow, error: &str, marker: &str, actual_micros: Opt
 pub fn resettle(ctx: &Ctx, request_id: &str) -> Res<i64> {
     let Some(repo) = &ctx.repo else { return Ok(0) };
     let n = settle_ledger(ctx, repo, request_id)?;
+    ctx.db.yield_lock();
     ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
     Ok(n)
 }

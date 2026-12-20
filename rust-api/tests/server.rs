@@ -767,7 +767,8 @@ async fn write_refusal_reaches_both_status_pages_even_when_cached() {
         for path in paths {
             let auth = (!path.starts_with("auth/")).then_some(token.as_str());
             let r = api.request(Method::POST, &format!("/api/v1/{path}"), auth, Some(json!({}))).send().await.unwrap();
-            assert_eq!(r.headers().get("retry-after").and_then(|h| h.to_str().ok()), Some("5"), "{path}: {}", r.status());
+            let after = r.headers().get("retry-after").and_then(|h| h.to_str().ok()).unwrap_or("");
+            assert!(matches!(after, "15" | "20"), "{path}: expected adaptive retry-after 15..=20, got {after:?} ({})", r.status());
             let (code, body) = answer(r).await;
             assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{path}: {body}");
         }
@@ -807,7 +808,7 @@ async fn a_full_queue_for_the_writer() {
     for n in notes {
         match n.await.unwrap() {
             (200, None, _) => written += 1,
-            (503, Some(after), at) => assert!(after == "5" && at < freed, "{after} {at:?}"),
+            (503, Some(after), at) => assert!(matches!(after.as_str(), "15" | "20") && at < freed, "{after} {at:?}"),
             other => panic!("{other:?}"),
         }
     }

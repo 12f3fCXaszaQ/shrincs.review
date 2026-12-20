@@ -7,7 +7,7 @@ import { loadGovernance } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { BudgetExhaustedError, GitHubError } from "../lib/github.ts";
-import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, RECHECK_SPREAD_WINDOW, authorChecks, checkOutput, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, prChecksDetailsUrl, selectWaitingForRecheck, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
+import { CHECK_NAME, POST_EVENT_RETRY_WAITS_MS, RECHECK_DEADLINE_MS, RECHECK_MAX, RECHECK_SPREAD_WINDOW, authorChecks, checkOutput, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, prChecksDetailsUrl, selectWaitingForRecheck, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 import { normalize, routesFor, sideRoutesFor } from "../webhook-ingest/core.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
@@ -1244,4 +1244,81 @@ describe("shrincs-gate check-run and hold-feedback visibility (#80657, SEC-08, R
     await handleHygiene(ev("pull_request.reopened"), deps);
     expect(comments).toEqual([]);
   });
+});
+
+describe("postEvent retry and logging for pr.synchronized / pr.checks (#88279)", () => {
+  it("retries transient 503/504 failures when posting pr.synchronized and pr.checks and records intake on recovery", async () => {
+    const waits: number[] = [];
+    let attempts = 0;
+    const { deps, calls } = fake({
+      api: {
+        postEvent: async (event) => {
+          attempts++;
+          if (attempts < 3) {
+            throw Object.assign(new Error("Task API 503"), { status: attempts === 1 ? 503 : 504 });
+          }
+          calls.events.push(event);
+        },
+      },
+    });
+    deps.sleepMs = async (ms) => void waits.push(ms);
+
+    const res = await handleHygiene(ev("pull_request.synchronize"), deps);
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([...POST_EVENT_RETRY_WAITS_MS]);
+    expect(calls.events).toHaveLength(1);
+    expect(calls.events[0]?.type).toBe("pr.synchronized");
+    expect(res.intake).toEqual(["FND-000010"]);
+
+    // Also retries transient failures on pr.checks clear events (e.g. review/labeled passing).
+    attempts = 0;
+    waits.length = 0;
+    calls.events.length = 0;
+    const reviewEv: NormalizedEvent = {
+      kind: "pull_request_review.submitted",
+      delivery: "d-rev-retry",
+      repo: "example/repo",
+      sender: { id: 77, login: "reviewer" },
+      review: { pr: 5, state: "approved", user_id: 77, commit_id: "b".repeat(40) },
+    };
+    await handleHygiene(reviewEv, deps);
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([...POST_EVENT_RETRY_WAITS_MS]);
+    expect(calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
+  });
+
+  effectIt.effect("does not retry permanent 4xx errors and logs hygiene.post_event_failed with status", () =>
+    Effect.gen(function* () {
+      const logged: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
+      const layer = Logger.layer([
+        Logger.make(({ logLevel, message, fiber }) => {
+          logged.push({
+            level: logLevel,
+            message: (Array.isArray(message) ? message : [message]).map(String).join(" "),
+            fields: { ...fiber.getRef(References.CurrentLogAnnotations) },
+          });
+        }),
+      ]);
+      const waits: number[] = [];
+      let attempts = 0;
+      const { deps } = fake({
+        api: {
+          postEvent: async () => {
+            attempts++;
+            throw Object.assign(new Error("bad request"), { status: 400 });
+          },
+        },
+      });
+      deps.sleepMs = async (ms) => void waits.push(ms);
+
+      const res = yield* handleHygieneEffect(ev("pull_request.synchronize"), deps).pipe(Effect.provide(layer));
+      expect(attempts).toBe(1);
+      expect(waits).toEqual([]);
+      expect(res.intake).toEqual([]);
+      const warn = logged.find((entry) => entry.message === "hygiene.post_event_failed");
+      expect(warn).toBeDefined();
+      expect(warn?.level).toBe("Warn");
+      expect(warn?.fields).toMatchObject({ pr: 5, event_type: "pr.synchronized", attempts: 1, status: 400 });
+    }),
+  );
 });
