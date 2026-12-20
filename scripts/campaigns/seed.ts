@@ -37,7 +37,82 @@ export interface SeedQuestionInput {
   targets: string[];
   pins: { pin: string; path?: string; lines?: string; symbol?: string }[];
   skill_track?: SkillTrack;
+  tools_needed?: string[];
   severity_guess?: string;
+}
+
+const LINE_RANGE_RE = /^(\d+)(?:-(\d+))?$/;
+
+/** Validate pin references on a candidate seed question (#67329, #100253): rejects "." paths, malformed/inverted/0 line ranges, out-of-bounds line numbers (when blobLineCounts is provided), and declaration-only headers missing their inventoried *_impl.h companion. */
+export function validateSeedPins(
+  label: string,
+  pins: SeedQuestionInput["pins"],
+  pinMap: ReadonlyMap<string, PinFrontMatter>,
+  blobLineCounts?: ReadonlyMap<string, number>,
+): string[] {
+  const errors: string[] = [];
+  if (!Array.isArray(pins) || pins.length === 0) {
+    errors.push(`${label}: pins must be non-empty`);
+    return errors;
+  }
+  const pathsByPin = new Map<string, Set<string>>();
+  for (const pr of pins) {
+    const pin = pinMap.get(pr.pin);
+    if (!pin) {
+      errors.push(`${label}: unknown pin ${pr.pin}`);
+      continue;
+    }
+    if (pr.path !== undefined) {
+      if (pr.path === "" || pr.path === "." || pr.path.startsWith("/") || pr.path.split("/").includes("..")) {
+        errors.push(`${label}: invalid pin path "${pr.path}" on ${pr.pin}`);
+        continue;
+      }
+      if (pin.paths && Object.keys(pin.paths).length > 0 && !Object.hasOwn(pin.paths, pr.path)) {
+        const dirMatch = Object.keys(pin.paths).some((k) => k.endsWith("/") && pr.path!.startsWith(k));
+        if (!dirMatch) errors.push(`${label}: path "${pr.path}" not listed in ${pr.pin}`);
+      }
+      let set = pathsByPin.get(pr.pin);
+      if (!set) {
+        set = new Set<string>();
+        pathsByPin.set(pr.pin, set);
+      }
+      set.add(pr.path);
+    } else if (pr.lines !== undefined) {
+      errors.push(`${label}: pin ${pr.pin} specifies lines "${pr.lines}" without a path`);
+    }
+    if (pr.lines !== undefined) {
+      const m = LINE_RANGE_RE.exec(pr.lines);
+      if (!m) {
+        errors.push(`${label}: pin ${pr.pin} has malformed lines "${pr.lines}"`);
+      } else {
+        const lo = Number(m[1]);
+        const hi = m[2] !== undefined ? Number(m[2]) : lo;
+        if (lo < 1 || hi < lo) {
+          errors.push(`${label}: pin ${pr.pin} has invalid line range "${pr.lines}" (must satisfy 1 <= start <= end)`);
+        } else if (pr.path && blobLineCounts) {
+          const blob = pin.paths?.[pr.path];
+          const maxLines = (blob ? blobLineCounts.get(`${pr.pin}:${pr.path}:${blob}`) : undefined)
+            ?? blobLineCounts.get(`${pr.pin}:${pr.path}`);
+          if (maxLines !== undefined && hi > maxLines) {
+            errors.push(`${label}: pin ${pr.pin}:${pr.path} lines "${pr.lines}" exceed blob length (${maxLines} lines)`);
+          }
+        }
+      }
+    }
+  }
+  for (const [pinId, citedPaths] of pathsByPin) {
+    const manifestPaths = pinMap.get(pinId)?.paths;
+    if (!manifestPaths) continue;
+    for (const p of citedPaths) {
+      if (p.endsWith(".h") && !p.endsWith("_impl.h")) {
+        const impl = p.replace(/\.h$/, "_impl.h");
+        if (Object.hasOwn(manifestPaths, impl) && !citedPaths.has(impl)) {
+          errors.push(`${label}: pin ${pinId} cites declaration header "${p}" without companion implementation "${impl}" (#100253)`);
+        }
+      }
+    }
+  }
+  return errors;
 }
 
 export function parseStartId(raw: string | undefined): number | null {
@@ -198,19 +273,7 @@ function main(): void {
         if (!nodeIds.has(t)) errors.push(`${label}: unknown target ${t}`);
       }
     }
-    if (!Array.isArray(q.pins) || q.pins.length === 0) {
-      errors.push(`${label}: pins must be non-empty`);
-    } else {
-      for (const pr of q.pins) {
-        const pin = pinMap.get(pr.pin);
-        if (!pin) {
-          errors.push(`${label}: unknown pin ${pr.pin}`);
-        } else if (pr.path && pin.paths && Object.keys(pin.paths).length > 0 && !Object.hasOwn(pin.paths, pr.path)) {
-          const dirMatch = Object.keys(pin.paths).some((k) => k.endsWith("/") && pr.path!.startsWith(k));
-          if (!dirMatch) errors.push(`${label}: path "${pr.path}" not listed in ${pr.pin}`);
-        }
-      }
-    }
+    errors.push(...validateSeedPins(label, q.pins, pinMap));
     const norm = normaliseText(fullTitle);
     const toks = tokens(fullTitle);
     for (const prev of batchSeen) {
@@ -297,7 +360,7 @@ function main(): void {
       `targets: [${q.targets.map(yamlStr).join(", ")}]`,
       `skill_track: ${yamlStr(track)}`,
       `min_tier: ${yamlStr(camp.seeding.min_tier)}`,
-      `tools_needed: ["none"]`,
+      `tools_needed: [${(q.tools_needed && q.tools_needed.length > 0 ? q.tools_needed : ["none"]).map(yamlStr).join(", ")}]`,
       `slots: ${camp.seeding.slots}`,
       `priority: ${camp.seeding.priority}`,
       `points_basis: "by-outcome"`,
