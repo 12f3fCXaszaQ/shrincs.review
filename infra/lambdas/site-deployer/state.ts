@@ -16,8 +16,10 @@ export const STATE_CONTENT_ENCODING = "gzip";
 
 /** Flush buffered NDJSON text into zlib every ~64 KiB so no giant JS string is ever allocated. */
 const ENCODE_FLUSH_CHARS = 64 * 1024;
-/** Maximum characters permitted in a single NDJSON line (guards against malformed newline-free streams). */
+/** Maximum characters permitted in a single NDJSON file entry line (guards against malformed newline-free streams). */
 const MAX_STATE_LINE_CHARS = 16 * 1024;
+/** Maximum characters permitted in the NDJSON header line (accommodates optional retired_assets map). */
+const MAX_STATE_HEADER_CHARS = 64 * 1024;
 /** Upper bound on entries accepted while decoding a state manifest. */
 const MAX_STATE_FILES = 2_000_000;
 
@@ -33,6 +35,8 @@ export interface DeployStateHeader {
   deployed_at?: string;
   signed_at?: string;
   file_count: number;
+  /** Retired hashed CSS/font assets retained in S3 for 7d: site-relative path -> retired_at ISO timestamp (ADR 0050). */
+  retired_assets?: Record<string, string>;
 }
 
 export interface DeployState {
@@ -44,6 +48,8 @@ export interface DeployState {
   signed_at?: string;
   /** Site-relative path -> sha256 hex of what was uploaded. */
   files: ReadonlyMap<string, string>;
+  /** Retired hashed CSS/font assets awaiting 7d S3 deletion grace period: site-relative path -> retired_at ISO timestamp. */
+  retired_assets?: ReadonlyMap<string, string>;
 }
 
 /** Thrown when `state.ndjson.gz` is corrupt, truncated, or structurally invalid. */
@@ -95,6 +101,19 @@ function parseHeader(line: string): DeployStateHeader {
   if (typeof h.file_count !== "number" || !Number.isSafeInteger(h.file_count) || h.file_count < 0 || h.file_count > MAX_STATE_FILES) {
     throw new StateFormatError(`state.ndjson.gz header file_count out of range: ${JSON.stringify(h.file_count)}`);
   }
+  let retiredAssets: Record<string, string> | undefined;
+  if (h.retired_assets !== undefined) {
+    if (typeof h.retired_assets !== "object" || h.retired_assets === null || Array.isArray(h.retired_assets)) {
+      throw new StateFormatError("state.ndjson.gz header retired_assets must be an object when present");
+    }
+    retiredAssets = {};
+    for (const [k, v] of Object.entries(h.retired_assets as Record<string, unknown>)) {
+      if (k.length === 0 || typeof v !== "string" || v.length === 0) {
+        throw new StateFormatError("state.ndjson.gz header retired_assets has invalid entry");
+      }
+      retiredAssets[k] = v;
+    }
+  }
   return {
     schema: STATE_SCHEMA_VERSION,
     sha: h.sha,
@@ -104,6 +123,7 @@ function parseHeader(line: string): DeployStateHeader {
     deployed_at: ts,
     ...(h.signed_at !== undefined ? { signed_at: h.signed_at } : {}),
     file_count: h.file_count,
+    ...(retiredAssets && Object.keys(retiredAssets).length > 0 ? { retired_assets: retiredAssets } : {}),
   };
 }
 
@@ -157,6 +177,10 @@ export async function encodeDeployStateNdjsonGz(state: DeployState): Promise<Uin
     }
   };
 
+  const retiredAssetsObj =
+    state.retired_assets && state.retired_assets.size > 0
+      ? Object.fromEntries([...state.retired_assets.entries()].sort(([a], [b]) => a.localeCompare(b)))
+      : undefined;
   const header: DeployStateHeader = {
     schema: STATE_SCHEMA_VERSION,
     sha: state.sha,
@@ -166,6 +190,7 @@ export async function encodeDeployStateNdjsonGz(state: DeployState): Promise<Uin
     deployed_at: state.deployed_at,
     ...(state.signed_at !== undefined ? { signed_at: state.signed_at } : {}),
     file_count: state.files.size,
+    ...(retiredAssetsObj ? { retired_assets: retiredAssetsObj } : {}),
   };
 
   try {
@@ -213,9 +238,11 @@ export async function decodeDeployStateNdjsonGz(input: Uint8Array | Readable): P
   let header: DeployStateHeader | undefined;
   let files: Map<string, string> | undefined;
 
+  const maxLineChars = () => (lineNum === 0 ? MAX_STATE_HEADER_CHARS : MAX_STATE_LINE_CHARS);
   const processLine = (line: string) => {
-    if (line.length > MAX_STATE_LINE_CHARS) {
-      throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+    const cap = maxLineChars();
+    if (line.length > cap) {
+      throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
     }
     lineNum++;
     if (lineNum === 1) {
@@ -245,14 +272,16 @@ export async function decodeDeployStateNdjsonGz(input: Uint8Array | Readable): P
       let start = 0;
       let nl = text.indexOf("\n");
       if (nl === -1) {
-        if (carry.length + text.length > MAX_STATE_LINE_CHARS) {
-          throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+        const cap = maxLineChars();
+        if (carry.length + text.length > cap) {
+          throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
         }
         carry += text;
         continue;
       }
-      if (carry.length + nl > MAX_STATE_LINE_CHARS) {
-        throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+      const cap = maxLineChars();
+      if (carry.length + nl > cap) {
+        throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
       }
       processLine(carry + text.slice(0, nl));
       carry = "";
@@ -301,5 +330,6 @@ export async function decodeDeployStateNdjsonGz(input: Uint8Array | Readable): P
     deployed_at: header.deployed_at ?? header.updated_at,
     ...(header.signed_at !== undefined ? { signed_at: header.signed_at } : {}),
     files,
+    ...(header.retired_assets ? { retired_assets: new Map(Object.entries(header.retired_assets)) } : {}),
   };
 }
