@@ -93,3 +93,8 @@ The only in-tree call sites are tests.c L508, L512 (round-trips of P0 and infini
 ## Counter-check
 
 The strongest objection is that the extended helper is internal and has no production callers today, so no current input path is vulnerable. That is why the finding claims only documentation and test coverage, not a runtime defect. A second objection is that field range validation already rejects bad encodings; however both coordinates in an off-curve pair can be in [0,p), so range validation passes and only the curve equation distinguishes them. Prior records GRV-084698 and GRV-075924 document the existing callers and round-trip tests without testing an off-curve pair or adding the wrapper note.
+
+
+## Status note
+
+Gate retrigger after delayed gate check; record content unchanged.
