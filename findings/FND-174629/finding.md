@@ -43,6 +43,8 @@ task: "TASK-933394"
 lease: "LSE-200630"
 claim: "Under the checked source tree, p521_scalar_inverse_var is used with public signature values but has no explicit public-input contract or taint/CI enforcement, so a future classified scalar reaching this variable-time helper would be caught only by review."
 links:
+  - type: "about"
+    target: "IMP-ext-libsecp521r1"
   - type: "cites"
     target: "FND-122570"
   - type: "cites"
