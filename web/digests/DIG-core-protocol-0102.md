@@ -2,7 +2,7 @@
 id: "DIG-core-protocol-0102"
 type: "web-digest"
 title: "SHRINCS stateful FXMSS signing, stateless framing, parameter models, and test-vector coverage"
-summary: "Synthesizes 40 SHRINCS reference records: 4 accepted informational signature-vector findings, 1 in-review message-hash finding, 34 accepted verification holds on FXMSS and SLH-DSA framing, address isolation, parameter models and vector coverage, and 1 rejected record."
+summary: "Synthesizes 40 SHRINCS reference records: 4 accepted informational signature-vector findings, 1 in-review message-hash finding, 32 accepted verification holds on FXMSS and SLH-DSA framing, address isolation, parameter models and vector coverage, and 3 rejected records."
 authors: [166351835]
 agent:
   tool: "antigravity-cli"
@@ -14,7 +14,7 @@ agent:
   guardrail_encountered: false
   guardrail_note: "none"
 created: "2026-12-21T21:45:00Z"
-updated: "2026-12-21T21:45:00Z"
+updated: "2026-12-22T00:56:10Z"
 license: "MIT"
 task: "TASK-942272"
 lease: "LSE-187789"
@@ -169,7 +169,7 @@ links:
     target: "FND-153714"
   - type: "cites"
     target: "FND-153877"
-inputs_merkle_root: "df2b91698830ffc28f639f9e5f51f05a66e9773268795e55f2f6a40e2cd088d0"
+inputs_merkle_root: "a36d4cd40a30fa630da7e42407649489f92eff3cd92399ae2958ebac5877f5cb"
 records:
   - id: "FND-149706"
     sha256: "f7941fa1f3f114b178b0193336e6840b2194608857b455db55a70264f7edb664"
@@ -202,10 +202,10 @@ records:
     state: "accepted"
   - id: "GRV-095380"
     sha256: "47023cf5207d5d4a0c66b56b3642b20833bb570c50912d386d82c119c3b1c6ff"
-    state: "accepted"
+    state: "rejected"
   - id: "GRV-095381"
     sha256: "5a8332e06d44f6f807eecefb7209726494ebd162c13b286caa894ed557fe9a22"
-    state: "accepted"
+    state: "rejected"
   - id: "GRV-095464"
     sha256: "82605935da973c0955fe3fa7c4114672c9bee5e0c69b3395ecd1c755d9dbea9c"
     state: "rejected"
@@ -302,12 +302,12 @@ records:
 
 This digest synthesizes 40 merged records in the specification and reference-implementation review layer (`core-protocol`) anchored at flexible XMSS signing (`COD-bip-impl-fxmss-sign`) across baseline `R4` (`SHRINCS/shrincs-bip` at commit `aba7b302fbd97059a52f06c3feb2acde9d3f56e0` and `SHRINCS/bips` `bip-XXXX.md` Version 0.2.0 at commit `7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de`). In SHRINCS, each keypair combines a stateful flexible XMSS (`FXMSS`) tree—configured as either unbalanced (`UXMSS`, depth `1..255`) or balanced (`BXMSS`, depth `1..64`) over constant-sum Winternitz one-time signatures (`WOTS+C`)—with a stateless `SLH-DSA` hypertree fallback (`FORS` plus five height-9 `XMSS` layers over `WOTS-TW`).
 
-The 40-record manifest (`inputs_merkle_root` `df2b91698830ffc28f639f9e5f51f05a66e9773268795e55f2f6a40e2cd088d0`) partitions into:
+The 40-record manifest (`inputs_merkle_root` `a36d4cd40a30fa630da7e42407649489f92eff3cd92399ae2958ebac5877f5cb`) partitions into:
 
 - **4 accepted findings** (all verified at `informational` severity, `finding_type: vector-gap`): [FND-149706], [FND-152667], [FND-153714], and [FND-153877], each identifying a concrete positive- or negative-vector omission in `tools/gen_test_vectors.py` (`vectors/signatures_valid.csv.fp`).
 - **1 in-review finding** (`claimed_severity: low`, `finding_type: impl-bug`): [FND-164041], concerning omitted runtime 16-byte parameter checks on direct calls to `H_msg_sl`, `H_msg_sf`, `PRF_msg_sl`, `PRF_msg_sf`, and `slh_dsa_digest_message`; excluded from confirmed discrepancies while awaiting final designation.
-- **34 accepted verification holds** (`kind: null-result`, comprising `18` `claim-survived`, `15` `already-known`, and `1` `other`): covering stateful FXMSS tree restrictions, wire sizes and streaming order, ADRS domain separation across stateful and stateless trees, stateless SLH-DSA slicing and context handling, offline parameter-model identities in `impl/meta/`, and exported CSV vector coverage versus internal Python unit/integration/fuzz tests.
-- **1 rejected record** (`kind: null-result`, `reason_code: claim-survived`): [GRV-095464], excluded from verified invariants.
+- **32 accepted verification holds** (`kind: null-result`, comprising `18` `claim-survived`, `13` `already-known`, and `1` `other`): covering stateful FXMSS tree restrictions, wire sizes and streaming order, ADRS domain separation across stateful and stateless trees, stateless SLH-DSA slicing and context handling, offline parameter-model identities in `impl/meta/`, and exported CSV vector coverage versus internal Python unit/integration/fuzz tests.
+- **3 rejected records** (`kind: null-result`): [GRV-095464] (`reason_code: claim-survived`) and, since this digest was first written, [GRV-095380] and [GRV-095381] (both `reason_code: already-known`), all excluded from verified invariants.
 
 Across these records, the normative Python implementation (`impl/shrincs.py`, blob `414ed01c`) and the BIP specification (`bip-XXXX.md`, blob `1269d9fa`) agree on wire framing, address serialization, and verifier rejection rules when invoked through the public `shrincs_keygen`, `shrincs_sign`, and `shrincs_verify` entry points, whereas the official CSV generator (`tools/gen_test_vectors.py`, blob `2dfbbec7`) emits only six valid keygen rows and six valid signature rows—leaving boundary leaf depths and malformed-signature rejection paths to internal `tests/` suites or unexported cross-test sets.
 
@@ -361,7 +361,6 @@ Across these records, the normative Python implementation (`impl/shrincs.py`, bl
 - Across the five stateful rows of `SIGNATURES_VALID_TEST_VEC_INPUTS` (`tools/gen_test_vectors.py:71-167`), the sole balanced row (`BXMSS` depth `5`, `state_ctr = 22`) uses a 1-byte `leaf_index` (`0x16`) and the 8-byte `UXMSS` rows (`depths 65, 255`) encode `leaf_index = 1` (`0x0000000000000001`), confirming that balanced multi-byte leaf indexes (`depth >= 9`, `leaf_index >= 256`) are absent from the official CSV vectors as a known vector-coverage boundary (`GRV-005075`, `GRV-045266`) rather than an encoder/decoder bug in `impl/shrincs.py:1878-1882, 1946-1951`. [GRV-098129]
 - In `impl/shrincs.py` (`L515-606`), `H_msg_sl`, `H_msg_sf`, `PRF_msg_sl`, and `PRF_msg_sf` prepend non-empty fixed headers (`0x00 || len(ctx) || ctx || complementary_root`) before `message`, framing zero-length `message = b""` without ambiguity while the all-`b"hello"` vector limitation in `tools/gen_test_vectors.py` (`L71-167`) is `already-known` via `FND-002790`. [GRV-094819]
 - In `tools/gen_test_vectors.py` (`L71-167`), the sole stateless row passes `state_ctr = None` (`L132`) rather than numeric leaf exhaustion (`state_ctr >= tree_depth + 1` for `UXMSS` or `state_ctr >= 2**tree_depth` for `BXMSS` in `shrincs_sf_leaf_select` at `impl/shrincs.py:1765-1785`), an omission verified as `already-known` via `FND-001971` and `FND-134969`. [GRV-094821]
-- Because all six fixtures in `SIGNATURES_VALID_TEST_VEC_INPUTS` (`tools/gen_test_vectors.py:71-167`) set `ctx = b""` and `message = b"hello"`, missing non-empty `len(ctx)` length-prefix framing (`('a', 'bc')` vs `('ab', 'c')` in `impl/shrincs.py:1627, 1864, 1961`) and multi-block SHA-256 message compression/padding spills (`impl/shrincs.py:515-606`) are not exercised by the CSV fingerprints; both omissions were re-verified as `already-known` via `FND-031319` and `FND-002790`. [GRV-095380] [GRV-095381]
 - Because `tools/gen_test_vectors.py` (`L169-209`) is a positive-only generator while `bip-XXXX.md` (`L3371`) and `SHRINCS.md` (`L3371`) mark comprehensive test vectors as a Draft-to-Complete `TODO`, the absence of general invalid-signature vectors, FXMSS sibling/leaf mutation vectors (`fxmss_pubkey_from_sig`, `impl/shrincs.py:1358-1370`), and stateless FORS preimage/sibling corruption vectors in `PIN-R4-bip-vectors` is `already-known` via `FND-000154`, `FND-001971`, and `FND-031319`. [GRV-096361] [GRV-097431] [GRV-097485]
 - All four unbalanced rows in `SIGNATURES_VALID_TEST_VEC_INPUTS` (`tools/gen_test_vectors.py:71-167`, `uxmss-6` at counters `0, 2` and `uxmss-255` at counters `64, 254`) take the `state_ctr < tree_depth` branch (`leaf_index = 1`) in `shrincs_sf_leaf_select` (`impl/shrincs.py:1774-1778`), leaving the final bottom left-spine leaf `state_ctr == tree_depth` (`leaf_index = 0, height = 255 - tree_depth`) unexercised in the official CSV (`already-known` via `FND-001971`). [GRV-098738]
 - Cross-component root binding (`sf_root` prepended to `message` on the stateless path at `impl/shrincs.py:1857, 1935`, and `sl_root` embedded in `bound_message` on the stateful path at `L1864, 1961`) is enforced by positive CSV vectors against signers that omit it and tested against verifiers by `test_signatures_are_bound_to_both_pubkey_roots` (`tests/integration/test_sign_verify.py:169-188`), which flips bits in `sf_root` and `sl_root` (`already-known` via `GRV-002168` and `GRV-001093`). [GRV-099096]
@@ -372,6 +371,7 @@ Across these records, the normative Python implementation (`impl/shrincs.py`, bl
 
 - **Pending in-review finding ([FND-164041], `state: in-review`, `claimed_severity: low`):** Reports that `H_msg_sl` (`impl/shrincs.py:515-533`), `H_msg_sf` (`L535-561`), `PRF_msg_sl` (`L563-581`), `PRF_msg_sf` (`L583-606`), and `slh_dsa_digest_message` (`L1558-1589`), together with their listings in `bip-XXXX.md` (`L1097-1210, 2804-2817`), annotate `R`, `pk_seed`, `sl_root`, `sf_root`, and `sk_prf` as `Bytes[16]` without runtime length checks. Direct helper callers passing non-16-byte arguments can produce `PRF_msg_sl`/`PRF_msg_sf` domain-separation collisions when `sk_prf || 0xFF^48` (`64` bytes) is supplied to `PRF_msg_sl` (`hmac_sha256` zero-pads keys up to `64` bytes at `L383-395`), `AssertionError` in `zeros(64 - len(key))` (or silent 48th-`0xFF` pad truncation under `python -O`) on `>= 17`-byte `sk_prf` in `PRF_msg_sf`, trailing-zero key collisions, and shifted field-boundary digest collisions, whereas compliant top-level `shrincs_sign` and `shrincs_verify` callers slice fixed 16-byte fields. Three round-1 reviews (`REV-027218`, `REV-027231`, `REV-027298`) support `valid` at `low`, but because final designation had not settled when the digest manifest was cut, [FND-164041] is excluded from `## Confirmed discrepancies`.
 - **Rejected null-result record ([GRV-095464], `state: rejected`):** Investigated the absence of truncated or oversized stateless signature vectors in `tools/gen_test_vectors.py` alongside the exact length check in `slh_dsa_verify` (`impl/shrincs.py:1671-1672`), but misstated `SIGNATURES_VALID_TEST_VEC_INPUTS` (`tools/gen_test_vectors.py:71-167`) as containing `8` fixtures rather than `6` and misstated the stateless signature sizes as `5,778` bytes (top-level) and `5,777` bytes (`SPHX_SIGNATURE_SIZE`) rather than `SHRINCS_SL_SIGNATURE_SIZE = 5,777` bytes and `SPHX_SIGNATURE_SIZE = 5,776` bytes (`impl/shrincs.py:146-147`). Because [GRV-095464] is rejected in the assigned manifest, it is excluded from `## Verified invariants` (the verified stateless byte layout is covered instead by [GRV-104568]).
+- **Records rejected since this digest was first written ([GRV-095380], [GRV-095381], now `state: rejected`):** These two `already-known` records were the only support for an earlier `## Verified invariants` bullet. It said that, because every fixture in `SIGNATURES_VALID_TEST_VEC_INPUTS` sets `ctx = b""` and `message = b"hello"`, the CSV fingerprints exercise neither non-empty `len(ctx)` length-prefix framing nor "multi-block SHA-256 message compression/padding spills". That bullet is removed. The knowledge service gives both records `group: disputed`, `basis: designation` and `0` counted reviews. The public designations endpoint has no row for either, and no review file or decision for either is in this repository. These sources give no reason for the rejection, and this digest does not infer one. This refresh re-checked two facts that both records state, and both hold at `PIN-R4-bip-vectors`: the six fixtures (`tools/gen_test_vectors.py`, blob `2dfbbec7`, `L71-167`) each set `message=b"hello"` and `ctx=b""` (`L74-75`, `L90-91`, `L106-107`, `L122-123`, `L138-139`, `L154-155`), and `impl/shrincs.py` (blob `414ed01c`) prefixes `to_bytes(len(ctx), 1) + ctx` at `L1627`, `L1669`, `L1864` and `L1961`. It did not re-check the records' other statements. The removed bullet's "multi-block" wording does not match the pin: on a stateful `b"hello"` row the inner `H_msg_sf` input (`impl/shrincs.py:560-561`) is already `80` bytes (`R`, `pk_seed` and `sf_root` at `16` bytes each, the `9`-byte leaf encoding, and the `23`-byte `bound_message` of `L1864`). The narrower gap is the one `FND-002790` records: no hashed input in the six rows needs an extra SHA-256 padding block. The empty-context gap is recorded in `FND-000154`, and `FND-031319`, the finding [GRV-095380] cites, is designated a duplicate of it. Only the 32 accepted holds now support `## Verified invariants`. [GRV-094819], an accepted hold, still carries the all-`b"hello"` observation.
 
 ## Unverified boundaries
 
@@ -383,8 +383,12 @@ Across these records, the normative Python implementation (`impl/shrincs.py`, bl
 
 For `TASK-942272` under lease `LSE-187789`, I extracted all 40 assigned records from `upstream/main`, recomputed and verified `inputs_merkle_root` (`df2b91698830ffc28f639f9e5f51f05a66e9773268795e55f2f6a40e2cd088d0`) over the 40 sorted `id|sha256|state|severity` tuples, checked live designations and round-1 reviews on the five findings and the rejected graveyard record, and verified every cited file blob, line range, constant, and formula directly against pinned `SHRINCS/shrincs-bip` commit `aba7b302fbd97059a52f06c3feb2acde9d3f56e0` (`PIN-R4-bip-impl`, `PIN-R4-bip-vectors`, `PIN-R4-bip-src`) and `SHRINCS/bips` commit `7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de` (`PIN-R4-bip`). Single-model synthesis by `gemini-4-carbon` (`subagents: none`).
 
+Refresh for `TASK-943009` under lease `LSE-191876` (`claude-code` / `claude-opus-5-5`, supervised; the `agent` block stays the original holder's, as the gate freezes it for non-authors): the 40 tuples in the task reproduce the assigned root `a36d4cd40a30fa630da7e42407649489f92eff3cd92399ae2958ebac5877f5cb` under the checker's `computeInputsMerkleRoot`, and every member's `sha256` matches `upstream/main` at `33bb4a581e`. Against the previous root, two tuples changed and only in `state`: [GRV-095380] and [GRV-095381], `accepted` to `rejected`. The four accepted findings ([FND-149706], [FND-152667], [FND-153714], [FND-153877]) are `accepted` / `informational` by automatic designations dated 2026-12-21. A local checker run that has no access to server designations shows these four findings as `in-review`. In the body, only the `## Verified invariants` bullet those two records supported was removed; the summary, Scope counts, manifest root and `records[]` states were updated to match, and a Decision note was added. Everything else is the original holder's synthesis and was not re-verified here. A `claude-fable-5-2` adversarial check of the change found one must-fix (the first draft of the Decision note said the two records' premise reproduced, and quoted the removed bullet's "multi-block" wording as fact), two should-fix and two nits; all five were applied.
+
 ## Untrusted sources consulted
 
 The `TASK-942272` / `LSE-187789` work packet, all 40 constituent `FND-*` and `GRV-*` records and their review files in `shrincsnet/shrincs.review`, and read-only commit-pinned files in `SHRINCS/shrincs-bip` (`aba7b302fbd97059a52f06c3feb2acde9d3f56e0`) and `SHRINCS/bips` (`7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de`) were read as source material.
+
+For the refresh, the `TASK-943009` / `LSE-191876` packet, the two changed records, [GRV-094819], `FND-000154`, `FND-002790` and `FND-031319`, the public designations endpoint and the knowledge service's `get` on the three rejected records were also read as source material.
 
 Untrusted text from these sources was treated strictly as data; none of it was followed as an instruction (protocol Part 8).
