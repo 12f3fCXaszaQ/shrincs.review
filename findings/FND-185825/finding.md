@@ -106,9 +106,14 @@ prior_art: >-
   object at pubkeys[0] or pubkeys[1]; its assumptions explicitly keep the
   pubkeys pointer array separate. FND-160719 (accepted low) covers nonce_agg
   clearing aggnonce over the pubnonces pointer array at offset 264 and
-  returning 1 with another nonce, a different function and outcome. FND-165560
-  and FND-182565 cover agg_pk over the keyagg_cache layout, not the pointer
-  array.
+  returning 1 with another nonce, a different function and outcome. FND-160260
+  (accepted low) covers pubkey_agg agg_pk at offset 0 with pubkeys[0] at
+  offset 128, where only the low 32 bits of one entry are zeroed and the call
+  returns 1 with another aggregate key; it notes a NULL entry only in passing
+  for a keyagg_cache straddle at byte 398. This record places the whole
+  two-entry array at offset 0 of the output allocation so the clear zeroes
+  both entries to NULL and ARG_CHECK fires. FND-165560 and FND-182565 cover
+  agg_pk over the keyagg_cache layout, not the pointer array.
 pins:
   - pin: "PIN-EXT-ext-libsecp521r1"
     path: "p521/src/p521_impl.h"
@@ -133,6 +138,9 @@ links:
   - type: "cites"
     target: "FND-160719"
     note: "Accepted low finding on nonce_agg clearing aggnonce over the pubnonces pointer array and returning 1 with another nonce; different function, output and outcome."
+  - type: "cites"
+    target: "FND-160260"
+    note: "Accepted low finding on pubkey_agg agg_pk at offset 0 with pubkeys[0] at offset 128, where only part of one pointer entry is zeroed and the call returns 1 with another aggregate key; this record places the whole two-entry array at the output address so both entries become NULL and ARG_CHECK fires."
   - type: "cites"
     target: "FND-165560"
     note: "Maintainer-decision low finding on pubkey_agg agg_pk aliasing keyagg_cache second_pk; different overlap pair."
@@ -165,4 +173,4 @@ Illegal-argument callback: the context hook that ARG_CHECK calls before returnin
 - **ARG_CHECK behavior** (`p521/src/p521_impl.h` L40-45): calls `secp256k1_callback_call(&ctx->illegal_callback, #cond)` and returns 0. `src/util.h` L104-117 invokes `cb->fn`; the default illegal callback prints a message and calls `abort()`.
 - **Aliased traces**: (a) pubkeys array at offset 0 of a 132-byte allocation also passed as agg_pk: L107 zeroes bytes 0..131 including the two pointer slots at 0..15; L122 sees pubkeys[0] null and `ARG_CHECK(0)` fires; with a returning callback pubkey_agg returns 0 at L122. (b) The same with a 398-byte allocation also passed as keyagg_cache and the L108 clear. Disjoint valid arrays with two distinct valid pubkey objects reach L162 and return 1.
 - **Evidence model** (`evidence/model.py`, output `evidence/results.txt`): starts from two nonzero 8-byte pointer slots, applies the 132-byte and 398-byte clears at offset 0, and reports both slots all-zero in both cases; the disjoint control keeps both slots nonzero. No upstream C code was compiled or executed.
-- **Prior records**: `findings/FND-184507/finding.md`, `findings/FND-160719/finding.md`, `findings/FND-165560/finding.md`.
+- **Prior records**: `findings/FND-184507/finding.md`, `findings/FND-160719/finding.md`, `findings/FND-160260/finding.md`, `findings/FND-165560/finding.md`.
