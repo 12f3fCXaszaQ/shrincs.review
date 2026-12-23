@@ -95,3 +95,7 @@ None.
 ## Detailed verification
 
 I fetched the pinned files read-only from the commit and verified git blob IDs `6bc9fd1f...` (`ecdsa/cast.go`), `d63058fd...` (`ecdh/cast.go`), `9f4ef333...` (`ecdsa.go`), and `2afe227b...` (`ecdh.go`). `ecdsa/cast.go` L66-103 uses `testPrivateKey()` whose `curve: p256` (`L15-50`) and calls `sign(P256(),...)`/`verify(P256(),...)`; L106-135 uses `bits2octets(P256(),hash)` and `sign(P256(),...)`. `ecdh/cast.go` L17 uses `p256` keys and `ecdh(P256(),...)`. Searching those two files finds no `P521`/`p521` token. `ecdsa.go` defines `P521()` L138-146 and `_P521` L140-146; `fipsSelfTest()` calls at L163 (NewPrivateKey), L201 (GenerateKey), L291 (Sign), L471 (Verify); `fipsSelfTestDeterministic()` at L339. `ecdh.go` defines `P521()` L118-125 and calls `fipsSelfTest()` at L139 (GenerateKey), L190 (NewPrivateKey), L236 (ECDH). `fips140/cast.go` L10-37 describes CAST as a mandatory self-check before algorithm use. No P-521 CAST exists in either package. Counter-check: strongest doubt was whether `GenerateKey`'s per-key P-521 PCT or the `P256()` naming could cover P-521; PCT is not a startup CAST and runs only after key generation, while all P-521 imports/sign/verify/ECDH only run the P-256 CAST body. Null? No—this is a new informational vector-gap finding.
+
+## Status note
+
+Gate retrigger after delayed gate check; record content unchanged.
