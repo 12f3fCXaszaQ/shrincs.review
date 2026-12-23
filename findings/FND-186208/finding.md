@@ -99,3 +99,7 @@ I fetched the pinned files read-only from the commit and verified git blob IDs `
 ## Status note
 
 Gate retrigger after delayed gate check; record content unchanged.
+
+## Status note
+
+Second gate retrigger after missing gate check; record content unchanged.
