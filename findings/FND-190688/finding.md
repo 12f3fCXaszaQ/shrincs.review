@@ -121,3 +121,7 @@ Test coverage at the same pin:
 - `src/test/data/script_tests.json` L1057-1058 contains OP_VERIF and OP_VERNOTIF rows, but their flags are `P2SH,STRICTENC` (BASE), not tapscript; they also execute the opcodes rather than placing them in an unexecuted branch.
 
 Consequently a change that returned success (or skipped the default) for OP_VERIF/OP_VERNOTIF only when `!fExec` and `sigversion == TAPSCRIPT_C2` would pass the stored functional and vector tests, while changing consensus validity. Severity is informational under `policy/severity.yaml`: a concrete missing test for malformed unexecuted conditional scripts in leaf version 0xc2; the interpreter is correct today. This extends GRV-119697 (the 15 CVE disabled opcodes) and records the hashstone-pin counterpart to the net-node behavior recorded in GRV-011670 and GRV-094825; neither pins nor tests these two opcodes in the hashstone vector corpus.
+
+## Status note
+
+Gate retrigger after lookup hold; record content unchanged. recheck 1
