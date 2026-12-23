@@ -104,6 +104,11 @@ prior_art: >-
   verifier. GRV-107769 records that no generator script for the JSON is
   committed. FND-091626 notes one bit per byte is flipped in the C++ loop; the
   present gap is the Python verifier never receiving the negative rows.
+  GRV-114897 records that the C++ vector test runs the off-size rows 53-57
+  while only the Python test_sign_verify omits off-size inputs, and GRV-049790
+  records that the Python tamper loop flips one bit in four selected bytes;
+  this record files the coverage defect as a vector-gap finding across all
+  four rejecting guard groups, not lengths alone.
 pins:
   - pin: "PIN-R4-net-node"
     path: "test/functional/test_framework/crypto/p521.py"
@@ -152,6 +157,12 @@ links:
   - type: "cites"
     target: "GRV-113929"
     note: "Ad-hoc Python replay of all 64 rows; not a pinned test, so the coverage gap remains."
+  - type: "cites"
+    target: "GRV-114897"
+    note: "Records that the C++ vectors exercise the length gate rows 53-57 and only Python omits off-size inputs; this finding covers all rejecting guards."
+  - type: "cites"
+    target: "GRV-049790"
+    note: "Records the four-byte smoke loop in test_sign_verify; this finding turns the coverage observation into a vector-gap record."
 follow_ups: []
 ---
 
