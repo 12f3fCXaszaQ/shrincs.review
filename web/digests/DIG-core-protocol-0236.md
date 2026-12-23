@@ -170,7 +170,7 @@ The methods are not interchangeable. Most records use pinned-source reading and 
 
 ## Confirmed discrepancies
 
-No assigned member is an `FND-` record or reports a new discrepancy in the pinned artifacts. Related findings discussed by members remain separate inputs: [FND-106209] and [FND-106430] concern zero-filled output behavior, and [FND-125478] concerns secret-temporary scrubbing in a different SafeGCD path. Those findings are not counted as members or re-decided here.
+No assigned member is an `FND-` record or reports a new discrepancy in the pinned artifacts. Related findings discussed by members are outside this assigned membership and are not counted as inputs or re-decided here.
 
 ## Verified invariants
 
