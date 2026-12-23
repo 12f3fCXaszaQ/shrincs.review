@@ -102,3 +102,7 @@ The strongest objection is that aliasing is already tested indirectly: sqrt call
 ## Limits
 
 Static source reading and text/regex scan only; no C compiler or test binary was run. The `tests.c` blob is not listed in the hashstone pin manifests, so only pinned field headers are in the pin list; the tests.c blob hash is given in the body and was checked with git hash-object against the local pinned tree.
+
+## Status note
+
+Gate retrigger after lookup hold; record content unchanged. recheck 1
