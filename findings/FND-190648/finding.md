@@ -110,3 +110,7 @@ Relay tests at `b469e9c9`:
 Counter-check with a P2MR-only mutation: if the c0 limit for witness v2 were lowered to 79, the L271 spend has a 64-byte signature item (<=79) and remains allowed; the L274 witness has a 64-byte signature and an 81-byte item (81>79) and is still rejected with the same reason; the c2 rows use the 5,778 limit; all other P2MR checks are annex, inactive-spend or future-leaf checks unaffected by the c0 item limit. In feature_tapscript_c2.py, the Taproot 80-byte acceptance stays at 80 if the mutation is P2MR-specific. My scan of the baseline test files found no other P2MR relay case; thus a lowering of the P2MR c0 limit to any value in 65..79 bytes passes the suite, while lowering it to 64 or less would newly reject the existing 64-byte signature at feature_p2mr.py L271, so the observed gap is precisely the range from the tested 64-byte item up to (but excluding) the tested 81-byte rejection.
 
 Severity is informational under `policy/severity.yaml`: a concrete missing boundary test in the pinned functional suite, with no current runtime defect. It extends FND-186596 (the analogous missing accepted boundary for the 5,778-byte c2 P2MR relay limit) to the 80-byte c0 limit; the functions and limits differ, so it is not a duplicate.
+
+## Status note
+
+Gate retrigger after lookup hold; record content unchanged. recheck 1
