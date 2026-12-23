@@ -157,3 +157,7 @@ FND-122362 and FND-113549 concern the older upstream hashstone-vendor input at 5
 ## Limits
 
 Static reading of the pinned vendored P-521 source and tests only; no contributor code was compiled or executed, and no test binary was run.
+
+## Status note
+
+Gate retrigger after lookup hold; record content unchanged. recheck 1
